@@ -2098,8 +2098,18 @@ static void dr_swap(struct usbpd *pd)
 
 		typec_set_data_role(pd->typec_port, TYPEC_HOST);
 
-		/* ensure host is started before allowing DP */
-		extcon_blocking_sync(pd->extcon, EXTCON_USB_HOST, 0);
+		/*
+		 * Do not blocking-sync here. Host start is already synchronized
+		 * inside start_usb_host() above, and the value passed here is 0,
+		 * which is neither "start" nor "stop".
+		 *
+		 * Worse: this call reaches dwc3_usb_blocking_sync(), which does
+		 * drain_workqueue(mdwc->sm_usb_wq) from the usbpd worker. If the
+		 * OTG state machine is concurrently tearing down xhci
+		 * (dwc3_otg_start_host -> dwc3_host_exit -> xhci_plat_remove ->
+		 * hub_quiesce -> flush_delayed_work), the two workers wait on
+		 * each other and the PD state machine dies until reboot.
+		 */
 
 		usbpd_send_svdm(pd, USBPD_SID, USBPD_SVDM_DISCOVER_IDENTITY,
 				SVDM_CMD_TYPE_INITIATOR, 0, NULL, 0);
@@ -3577,8 +3587,20 @@ static void handle_state_vcs_wait_for_vconn(struct usbpd *pd,
 /* Enters new state and executes actions on entry */
 static void usbpd_set_state(struct usbpd *pd, enum usbpd_state next_state)
 {
-	if (pd->hard_reset_recvd) /* let usbpd_sm handle it */
-		return;
+	if (pd->hard_reset_recvd) { /* let usbpd_sm handle it */
+		/*
+		 * Safety net: if usbpd_sm never runs again (e.g. its worker is
+		 * wedged in the dwc3/xhci teardown path), this flag stays set
+		 * forever and every state transition - including the ones
+		 * triggered by hard_reset_store - is silently dropped, so the
+		 * only way out is a reboot. Expire it after 1s.
+		 */
+		if (ktime_after(ktime_get(),
+			ktime_add_ms(pd->hard_reset_recvd_time, 1000)))
+			pd->hard_reset_recvd = false;
+		else
+			return;
+	}
 
 	usbpd_dbg(&pd->dev, "%s -> %s\n",
 			usbpd_state_strings[pd->current_state],
