@@ -50,6 +50,10 @@ jobs:
             git gnupg gperf libncurses-dev libssl-dev libxml2-utils \
             lzop rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
             python-is-python3
+          # libxml2.so.2 is loaded at runtime by the prebuilt ld.lld shipped in
+          # the ZyCromerZ clang bundle. The package was renamed to libxml2t64
+          # during the 64-bit time_t transition, so try both names.
+          sudo apt-get install -y libxml2t64 || sudo apt-get install -y libxml2
 
           mkdir -p ~/.cache/ccache_mikernel
           ccache -M 10G
