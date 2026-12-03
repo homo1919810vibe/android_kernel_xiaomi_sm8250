@@ -83,11 +83,25 @@ jobs:
           echo "Executing command: ./build_kernel.sh $ARGS"
           ./build_kernel.sh $ARGS
 
+      - name: Upload raw boot images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BootImages-${{ matrix.device }}-${{ matrix.ksu && 'KSU' || 'NoKSU' }}-${{ github.run_id }}
+          path: |
+            out_*/arch/arm64/boot/Image
+            out_*/arch/arm64/boot/dtb
+            out_*/arch/arm64/boot/dtbo.img
+          if-no-files-found: warn
+          compression-level: 0
+
       - name: Upload Kernel Artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: APTKernel-${{ matrix.device }}-${{ matrix.ksu && 'KSU' || 'NoKSU' }}-${{ github.run_id }}
           path: APTKernel_*.zip
+          if-no-files-found: ignore
           compression-level: 0 # 内核刷机包本身已是 zip 格式，无需二次压缩
 
   release:

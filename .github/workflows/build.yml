@@ -90,9 +90,23 @@ jobs:
         echo "Executing command: ./build_kernel.sh $ARGS"
         ./build_kernel.sh $ARGS
 
+    - name: Upload raw boot images
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: BootImages-${{ github.event.inputs.device }}-${{ github.event.inputs.target_os }}-${{ github.run_id }}
+        path: |
+          out_*/arch/arm64/boot/Image
+          out_*/arch/arm64/boot/dtb
+          out_*/arch/arm64/boot/dtbo.img
+        if-no-files-found: warn
+        compression-level: 0
+
     - name: Upload Flashable ZIP
+      if: always()
       uses: actions/upload-artifact@v7
       with:
         name: APTKernel-${{ github.event.inputs.device }}-${{ github.event.inputs.target_os }}-${{ github.run_id }}
         path: APTKernel_*.zip
+        if-no-files-found: ignore
         compression-level: 0 # 已经被 zip 压缩过，无需再二次压缩

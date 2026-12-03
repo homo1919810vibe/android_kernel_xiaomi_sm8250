@@ -102,11 +102,16 @@ echo " [*] Initializing AnyKernel3 Workspace"
 echo "==========================================="
 rm -rf anykernel
 echo "[*] Cloning AnyKernel3..."
-git clone https://github.com/AstideLabs/AnyKernel3 -b kona --single-branch --depth=1 anykernel
-echo "[+] AnyKernel3 cloned successfully."
-echo "[*] Adjusting AnyKernel3..."
-sed -i "s/^device\.name1=.*/device.name1=${DEVICE_NAME}/" anykernel/anykernel.sh
-echo "[*] AnyKernel3 adjusted successfully."
+if git clone https://github.com/AstideLabs/AnyKernel3 -b kona --single-branch --depth=1 anykernel; then
+    echo "[+] AnyKernel3 cloned successfully."
+    echo "[*] Adjusting AnyKernel3..."
+    sed -i "s/^device\.name1=.*/device.name1=${DEVICE_NAME}/" anykernel/anykernel.sh
+    echo "[*] AnyKernel3 adjusted successfully."
+else
+    rm -rf anykernel
+    echo "[!] AnyKernel3 source unavailable (AstideLabs/AnyKernel3#kona no longer exists)."
+    echo "[!] Continuing without ZIP packaging. Raw boot images will still be produced."
+fi
 echo "==========================================="
 
 # ==========================================
@@ -280,6 +285,12 @@ build_target() {
     if [ -f "${OUT_DIR}/arch/arm64/boot/Image" ]; then
         echo "[+] $OS_TYPE Build Successful!"
         echo "[+] Kernel Image path: ${OUT_DIR}/arch/arm64/boot/Image"
+
+        if [ ! -d anykernel ]; then
+            echo "[!] anykernel/ not available, skipping ZIP packaging for $OS_TYPE"
+            echo "[!] Raw boot images kept in: ${OUT_DIR}/arch/arm64/boot/"
+            return 0
+        fi
 
         echo "[*] Packaging to AnyKernel3 ($OS_TYPE)..."
         # 确保独立打包：清空现有的 kernels 目录
