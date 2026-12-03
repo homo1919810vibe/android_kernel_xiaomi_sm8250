@@ -15,7 +15,7 @@ permissions:
 jobs:
   build-matrix:
     name: Build ${{ matrix.device }} | ${{ matrix.ksu && 'KSU' || 'NoKSU' }} (AOSP + MIUI)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -47,13 +47,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl flex gawk \
-            git gnupg gperf libncurses-dev libssl-dev libxml2-utils \
+            git gnupg gperf libncurses-dev libssl-dev libxml2 libxml2-utils \
             lzop rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
             python-is-python3
-          # libxml2.so.2 is loaded at runtime by the prebuilt ld.lld shipped in
-          # the ZyCromerZ clang bundle. The package was renamed to libxml2t64
-          # during the 64-bit time_t transition, so try both names.
-          sudo apt-get install -y libxml2t64 || sudo apt-get install -y libxml2
 
           mkdir -p ~/.cache/ccache_mikernel
           ccache -M 10G
@@ -112,7 +108,7 @@ jobs:
     name: Publish GitHub Release
     if: ${{ github.event.inputs.publish_release == 'true' || github.event.inputs.publish_release == true }}
     needs: build-matrix
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
