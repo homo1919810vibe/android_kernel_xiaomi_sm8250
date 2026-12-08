@@ -219,6 +219,7 @@ struct lb_iter {
 };
 
 static int lb_add_file(struct lb_app *app, const char *path);
+static void lb_bitmap_free(struct lb_file *f);
 
 static int lb_actor(struct dir_context *ctx, const char *name, int namelen,
 		    loff_t off, u64 ino, unsigned int d_type)
