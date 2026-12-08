@@ -126,6 +126,14 @@ void ksu_observer_exit(void) { }
 KSU_PO
         echo "[!] pkg_observer replaced by a 4.19 stub."
     fi
+    # TWA_RESUME arrived in 5.8; 4.19 task_work_add() takes only two args.
+    # put_task_struct() also needs sched/task.h on this tree.
+    AL=KernelSU/kernel/policy/allowlist.c
+    if [ -f "$AL" ]; then
+        sed -i 's|task_work_add(tsk, cb, TWA_RESUME)|task_work_add(tsk, cb, true)|' "$AL"
+        grep -q 'linux/sched/task.h' "$AL" || \
+            sed -i '/#include <linux\/kref.h>/a #include <linux/sched/task.h>' "$AL"
+    fi
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
