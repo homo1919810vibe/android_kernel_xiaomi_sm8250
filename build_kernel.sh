@@ -114,6 +114,18 @@ KSU_SC
     # linux/mount.h, which is all the file needs.
     sed -i 's|#include <uapi/linux/mount.h>|#include <linux/mount.h>|' \
         KernelSU/kernel/infra/su_mount_ns.c 2>/dev/null || true
+    # fsnotify_ops.handle_inode_event only exists on 5.9+; 4.19 has the
+    # older handle_event signature.  Stub the observer: it only tracks
+    # package add/remove so the manager can be restarted, root is fine.
+    if [ -f KernelSU/kernel/manager/pkg_observer.c ]; then
+        sed -i 's|manager/pkg_observer\.o|manager/pkg_observer_stub.o|' KernelSU/kernel/Kbuild
+        cat > KernelSU/kernel/manager/pkg_observer_stub.c <<'KSU_PO'
+#include <linux/init.h>
+int ksu_observer_init(void) { return 0; }
+void ksu_observer_exit(void) { }
+KSU_PO
+        echo "[!] pkg_observer replaced by a 4.19 stub."
+    fi
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
