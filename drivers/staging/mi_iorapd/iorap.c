@@ -587,7 +587,7 @@ static void lb_snapshot_file(struct lb_file *f)
 
 	mapping = fp->f_mapping;
 	rcu_read_lock();
-	radix_tree_for_each_slot(slot, &mapping->page_tree, &iter, 0) {
+	radix_tree_for_each_slot(slot, &mapping->i_pages, &iter, 0) {
 		if (iter.index >= f->nr_pages)
 			break;
 		__set_bit(iter.index, bm);
