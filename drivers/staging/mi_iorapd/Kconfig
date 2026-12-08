@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0
+config MI_IORAPD
+	tristate "Xiaomi launch boost preread interface (/dev/iorap_dev)"
+	default y
+	help
+	  Provides /dev/iorap_dev, the character device that Xiaomi's iorapd
+	  (/system_ext/bin/iorapd, started by init.launch_boost.rc) opens to
+	  ask which file ranges should be faulted in before a package is
+	  launched.  iorapd performs the actual reads itself via
+	  posix_fadvise(POSIX_FADV_WILLNEED).
+
+	  Without this node iorapd fails open() in main() and init restarts
+	  it every five seconds, so launch-boost prereading never happens.
+
+	  The driver answers the sequential query: for the requested package
+	  it reports the APKs, odex/vdex and native libraries under
+	  /data/app, which is where the bulk of a cold start's major faults
+	  come from.  The vendor PTE recorder ("real timing") is not
+	  implemented; requests for it are refused so iorapd falls back to
+	  the sequential path.
+
+	  Say Y to enable launch-boost prereading.
+
+	  If unsure, say Y.  It can be turned off at runtime with
+	  setprop persist.sys.stability.PrereadEnable false.

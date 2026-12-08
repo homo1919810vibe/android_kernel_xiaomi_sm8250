@@ -134,4 +134,6 @@ source "drivers/staging/cam-reclaim/Kconfig"
 
 source "drivers/staging/binder_prio/Kconfig"
 
+source "drivers/staging/mi_iorapd/Kconfig"
+
 endif # STAGING
