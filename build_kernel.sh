@@ -110,6 +110,10 @@ void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
 KSU_SC
         echo "[!] seccomp_cache replaced by a 4.19 stub."
     fi
+    # uapi/linux/mount.h was split out in 5.2; 4.19 keeps MS_* in
+    # linux/mount.h, which is all the file needs.
+    sed -i 's|#include <uapi/linux/mount.h>|#include <linux/mount.h>|' \
+        KernelSU/kernel/infra/su_mount_ns.c 2>/dev/null || true
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
