@@ -138,19 +138,28 @@ struct lb_file {
 	char path[LB_PATH_MAX];
 };
 
+#define LB_MAX_APPS		16
+
+struct lb_app {
+	struct list_head node;
+	struct list_head files;
+	char pkg[LB_PKG_MAX];
+	u32 uid;
+	int pid;
+	unsigned int nr_files;
+};
+
 static DEFINE_MUTEX(lb_lock);
-static char lb_pkg[LB_PKG_MAX];
-static u32 lb_uid;
-static int lb_pid;
-static bool lb_have_app;
-static LIST_HEAD(lb_files);
-static unsigned int lb_nr_files;
+static LIST_HEAD(lb_apps);
+static unsigned int lb_nr_apps;
 
 /* diagnostics, surfaced through /proc/iorap_node/collect */
 static atomic_t lb_size_calls = ATOMIC_INIT(0);
 static atomic_t lb_info_calls = ATOMIC_INIT(0);
 static atomic_t lb_entries_sent = ATOMIC_INIT(0);
 static atomic_t lb_collect_calls = ATOMIC_INIT(0);
+static atomic_t lb_size_miss = ATOMIC_INIT(0);
+static atomic_t lb_info_miss = ATOMIC_INIT(0);
 
 /* ------------------------------------------------------------------ */
 /* directory walking                                                   */
@@ -166,6 +175,7 @@ struct lb_dir_ctx {
 	int (*actor)(struct lb_dir_ctx *c, const char *name, unsigned int type);
 	char dir[LB_PATHBUF];
 	enum lb_kind kind;
+	struct lb_app *app;
 };
 
 struct lb_iter {
@@ -173,7 +183,7 @@ struct lb_iter {
 	struct lb_dir_ctx *dc;
 };
 
-static int lb_add_file(const char *path);
+static int lb_add_file(struct lb_app *app, const char *path);
 
 static int lb_actor(struct dir_context *ctx, const char *name, int namelen,
 		    loff_t off, u64 ino, unsigned int d_type)
@@ -230,12 +240,13 @@ static int lb_actor_add(struct lb_dir_ctx *c, const char *name, unsigned int typ
 	if (!lb_wanted(c->kind, name))
 		return 0;
 	snprintf(path, sizeof(path), "%s/%s", c->dir, name);
-	lb_add_file(path);
+	lb_add_file(c->app, path);
 	return 0;
 }
 
 /* <pkg>/<sub>/arm64 */
-static void lb_scan_arch(const char *parent, const char *sub)
+static void lb_scan_arch(struct lb_app *app, const char *parent,
+			 const char *sub)
 {
 	struct lb_dir_ctx dc;
 	char dir[LB_PATHBUF];
@@ -243,6 +254,7 @@ static void lb_scan_arch(const char *parent, const char *sub)
 	snprintf(dir, sizeof(dir), "%s/%s/arm64", parent, sub);
 	dc.actor = lb_actor_add;
 	dc.kind = LB_K_ANY;
+	dc.app = app;
 	strscpy(dc.dir, dir, LB_PATHBUF);
 	lb_list_dir(&dc);
 }
@@ -260,7 +272,9 @@ static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int typ
 	if (!dash)
 		return 0;
 	plen = dash - name;
-	if (plen != strlen(lb_pkg) || strncmp(name, lb_pkg, plen))
+	if (!c->app)
+		return 0;
+	if (plen != strlen(c->app->pkg) || strncmp(name, c->app->pkg, plen))
 		return 0;
 
 	snprintf(dir, sizeof(dir), "%s/%s", c->dir, name);
@@ -271,13 +285,14 @@ static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int typ
 
 		dc.actor = lb_actor_add;
 		dc.kind = LB_K_APK;
+		dc.app = c->app;
 		strscpy(dc.dir, dir, LB_PATHBUF);
 		lb_list_dir(&dc);
 	}
 
 	/* compiled code and libraries */
-	lb_scan_arch(dir, "oat");
-	lb_scan_arch(dir, "lib");
+	lb_scan_arch(c->app, dir, "oat");
+	lb_scan_arch(c->app, dir, "lib");
 	return 0;
 }
 
@@ -290,12 +305,13 @@ static int lb_actor_hash(struct lb_dir_ctx *c, const char *name, unsigned int ty
 		return 0;
 
 	dc.actor = lb_actor_pkg;
+	dc.app = c->app;
 	snprintf(dc.dir, sizeof(dc.dir), "%s/%s", c->dir, name);
 	lb_list_dir(&dc);
 	return 0;
 }
 
-static int lb_add_file(const char *path)
+static int lb_add_file(struct lb_app *app, const char *path)
 {
 	struct lb_file *e;
 	struct kstat st;
@@ -303,7 +319,7 @@ static int lb_add_file(const char *path)
 	loff_t pages;
 	int ret;
 
-	if (lb_nr_files >= LB_MAX_FILES)
+	if (!app || app->nr_files >= LB_MAX_FILES)
 		return 0;
 	if (strlen(path) >= LB_PATH_MAX)
 		return 0;
@@ -331,44 +347,99 @@ static int lb_add_file(const char *path)
 	e->bitmap_longs = DIV_ROUND_UP(pages, 64);
 	strscpy(e->path, path, LB_PATH_MAX);
 
-	list_add_tail(&e->list, &lb_files);
-	lb_nr_files++;
+	list_add_tail(&e->list, &app->files);
+	app->nr_files++;
 	return 0;
 }
 
-static void lb_free_files(void)
+static void lb_app_free_files(struct lb_app *app)
 {
 	struct lb_file *f, *tmp;
 
-	list_for_each_entry_safe(f, tmp, &lb_files, list) {
+	list_for_each_entry_safe(f, tmp, &app->files, list) {
 		list_del(&f->list);
 		kfree(f);
 	}
-	lb_nr_files = 0;
+	app->nr_files = 0;
 }
 
-static void lb_reset(void)
+static void lb_app_remove(struct lb_app *app)
 {
-	lb_free_files();
-	lb_pkg[0] = '\0';
-	lb_uid = 0;
-	lb_pid = 0;
-	lb_have_app = false;
+	lb_app_free_files(app);
+	list_del(&app->node);
+	lb_nr_apps--;
+	kfree(app);
 }
 
-static void lb_scan_package(void)
+static void lb_apps_free_all(void)
+{
+	struct lb_app *a, *tmp;
+
+	list_for_each_entry_safe(a, tmp, &lb_apps, node)
+		lb_app_remove(a);
+}
+
+/* look the app up, moving it to the front so the oldest entry is evicted */
+static struct lb_app *lb_app_find(const char *pkg)
+{
+	struct lb_app *a;
+
+	list_for_each_entry(a, &lb_apps, node) {
+		if (!strcmp(a->pkg, pkg)) {
+			list_move(&a->node, &lb_apps);
+			return a;
+		}
+	}
+	return NULL;
+}
+
+static struct lb_app *lb_app_get_or_add(const char *pkg, u32 uid, int pid)
+{
+	struct lb_app *a;
+
+	a = lb_app_find(pkg);
+	if (a) {
+		a->uid = uid;
+		a->pid = pid;
+		lb_app_free_files(a);
+		return a;
+	}
+
+	if (lb_nr_apps >= LB_MAX_APPS) {
+		struct lb_app *last = list_last_entry(&lb_apps, struct lb_app, node);
+
+		lb_app_remove(last);
+	}
+
+	a = kzalloc(sizeof(*a), GFP_KERNEL);
+	if (!a)
+		return NULL;
+
+	strscpy(a->pkg, pkg, LB_PKG_MAX);
+	a->uid = uid;
+	a->pid = pid;
+	INIT_LIST_HEAD(&a->files);
+	list_add(&a->node, &lb_apps);
+	lb_nr_apps++;
+	return a;
+}
+
+static void lb_scan_package(struct lb_app *app)
 {
 	static const char *roots[] = { "/data/app", "/data/app-private" };
 	struct lb_dir_ctx dc;
 	int i;
 
-	lb_free_files();
+	if (!app)
+		return;
+	lb_app_free_files(app);
 
 	for (i = 0; i < (int)ARRAY_SIZE(roots); i++) {
 		dc.actor = lb_actor_hash;
+		dc.app = app;
 		strscpy(dc.dir, roots[i], LB_PATHBUF);
 		lb_list_dir(&dc);
-		if (lb_nr_files)
+		if (app->nr_files)
 			break;
 	}
 }
@@ -383,17 +454,17 @@ static size_t lb_entry_size(const struct lb_file *f)
 	       (size_t)f->bitmap_longs * sizeof(unsigned long);
 }
 
-static size_t lb_total_size(void)
+static size_t lb_total_size(struct lb_app *app)
 {
 	struct lb_file *f;
 	size_t sz = sizeof(struct lb_app_preread_info);
 
-	list_for_each_entry(f, &lb_files, list)
+	list_for_each_entry(f, &app->files, list)
 		sz += lb_entry_size(f);
 	return sz;
 }
 
-static void lb_fill_info(struct lb_app_preread_info *info)
+static void lb_fill_info(struct lb_app *app, struct lb_app_preread_info *info)
 {
 	struct lb_file *f;
 	struct lb_file_seq_info *pf;
@@ -402,7 +473,7 @@ static void lb_fill_info(struct lb_app_preread_info *info)
 
 	info->file_sequential.file_num = 0;
 
-	list_for_each_entry(f, &lb_files, list) {
+	list_for_each_entry(f, &app->files, list) {
 		bytes = lb_entry_size(f);
 		if (off + bytes > info->preread_info_buf_size)
 			break;
@@ -446,22 +517,33 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EINVAL;
 
 		mutex_lock(&lb_lock);
-		lb_reset();
-		strscpy(lb_pkg, owner.package_name, LB_PKG_MAX);
-		lb_uid = owner.uid;
-		lb_pid = owner.pid;
-		lb_have_app = true;
-		lb_scan_package();
-		mutex_unlock(&lb_lock);
+		{
+			struct lb_app *app = lb_app_get_or_add(owner.package_name,
+							       owner.uid, owner.pid);
 
-		atomic_inc(&lb_collect_calls);
-		pr_info("collect: uid=%u pid=%d pkg=%s files=%u\n",
-			owner.uid, owner.pid, owner.package_name, lb_nr_files);
+			if (!app) {
+				mutex_unlock(&lb_lock);
+				return -ENOMEM;
+			}
+			lb_scan_package(app);
+			atomic_inc(&lb_collect_calls);
+			pr_info("collect: uid=%u pid=%d pkg=%s files=%u\n",
+				owner.uid, owner.pid, app->pkg, app->nr_files);
+		}
+		mutex_unlock(&lb_lock);
 		return 0;
 
 	case LB_CLEAR:
+		if (copy_from_user(&owner, argp, sizeof(owner)))
+			return -EFAULT;
+		owner.package_name[LB_PKG_MAX - 1] = '\0';
 		mutex_lock(&lb_lock);
-		lb_reset();
+		{
+			struct lb_app *app = lb_app_find(owner.package_name);
+
+			if (app)
+				lb_app_remove(app);
+		}
 		mutex_unlock(&lb_lock);
 		return 0;
 
@@ -475,25 +557,30 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		sz.app_info.owner.package_name[LB_PKG_MAX - 1] = '\0';
 
 		mutex_lock(&lb_lock);
-		/* vendor semantics: -1 unknown app, -2 known but no files */
-		if (!lb_have_app ||
-		    strcmp(sz.app_info.owner.package_name, lb_pkg)) {
-			mutex_unlock(&lb_lock);
-			return -1;
+		{
+			struct lb_app *app =
+				lb_app_find(sz.app_info.owner.package_name);
+
+			/* vendor semantics: -1 unknown app, -2 known but no files */
+			if (!app) {
+				atomic_inc(&lb_size_miss);
+				mutex_unlock(&lb_lock);
+				return -1;
+			}
+			need = lb_total_size(app);
+			if (!need || list_empty(&app->files)) {
+				mutex_unlock(&lb_lock);
+				return -2;
+			}
+			if (need > LB_MAX_BUF) {
+				mutex_unlock(&lb_lock);
+				return -ENOMEM;
+			}
+			sz.info_size = need;
+			atomic_inc(&lb_size_calls);
+			if (atomic_read(&lb_size_calls) <= 5)
+				pr_info("size: pkg=%s need=%zu\n", app->pkg, need);
 		}
-		if (list_empty(&lb_files)) {
-			mutex_unlock(&lb_lock);
-			return -2;
-		}
-		need = lb_total_size();
-		if (need > LB_MAX_BUF) {
-			mutex_unlock(&lb_lock);
-			return -ENOMEM;
-		}
-		sz.info_size = need;
-		if (atomic_inc_return(&lb_size_calls) <= 5)
-			pr_info("size: pkg=%s need=%zu\n",
-				sz.app_info.owner.package_name, need);
 		mutex_unlock(&lb_lock);
 
 		if (copy_to_user(argp, &sz, sizeof(sz)))
@@ -519,21 +606,27 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		info->preread_info_buf_size = buf_size;
 
 		mutex_lock(&lb_lock);
-		if (!lb_have_app) {
-			mutex_unlock(&lb_lock);
-			vfree(info);
-			return -1;
+		{
+			struct lb_app *app =
+				lb_app_find(info->app_info.owner.package_name);
+
+			if (!app) {
+				atomic_inc(&lb_info_miss);
+				mutex_unlock(&lb_lock);
+				vfree(info);
+				return -1;
+			}
+			lb_fill_info(app, info);
+			atomic_inc(&lb_info_calls);
+			atomic_add(info->file_sequential.file_num,
+				   &lb_entries_sent);
+			if (atomic_read(&lb_info_calls) <= 5)
+				pr_info("info: pkg=%s files=%u\n", app->pkg,
+					info->file_sequential.file_num);
+			need = lb_total_size(app);
 		}
-		lb_fill_info(info);
-		atomic_inc(&lb_info_calls);
-		atomic_add(info->file_sequential.file_num, &lb_entries_sent);
-		if (atomic_read(&lb_info_calls) <= 5)
-			pr_info("info: pkg=%s files=%u\n",
-				info->app_info.owner.package_name,
-				info->file_sequential.file_num);
 		mutex_unlock(&lb_lock);
 
-		need = lb_total_size();
 		if (need > buf_size)
 			need = buf_size;
 		if (copy_to_user(argp, info, need))
@@ -578,24 +671,29 @@ static struct miscdevice lb_miscdev = {
 
 static int lb_collect_show(struct seq_file *m, void *v)
 {
-	struct lb_file *f;
-	unsigned int i = 0;
+	struct lb_app *a;
 
 	mutex_lock(&lb_lock);
 	seq_printf(m, "iorap version: %u.%u.%u\n", 3, 0, 0);
-	seq_printf(m, "mi_iorapd: file_sequential mode, apps: %u\n",
-		   lb_have_app ? 1U : 0U);
-	seq_printf(m, "calls: collect=%d size=%d info=%d, entries_sent=%d\n",
+	seq_printf(m, "mi_iorapd: file_sequential mode, apps: %u\n", lb_nr_apps);
+	seq_printf(m, "calls: collect=%d size=%d(info) info=%d(info), miss=%d/%d\n",
 		   atomic_read(&lb_collect_calls), atomic_read(&lb_size_calls),
-		   atomic_read(&lb_info_calls), atomic_read(&lb_entries_sent));
-	if (!lb_have_app || list_empty(&lb_files)) {
+		   atomic_read(&lb_info_calls), atomic_read(&lb_size_miss),
+		   atomic_read(&lb_info_miss));
+	seq_printf(m, "entries_sent=%d\n", atomic_read(&lb_entries_sent));
+	if (list_empty(&lb_apps)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {
-		seq_printf(m, "app:%s, uid:%u, file num: %u\n",
-			   lb_pkg, lb_uid, lb_nr_files);
-		list_for_each_entry(f, &lb_files, list)
-			seq_printf(m, "[%u] %s pages:%lld\n", i++, f->path,
-				   (long long)f->nr_pages);
+		list_for_each_entry(a, &lb_apps, node) {
+			struct lb_file *f;
+			unsigned int i = 0;
+
+			seq_printf(m, "app:%s, uid:%u, files:%u\n",
+				   a->pkg, a->uid, a->nr_files);
+			list_for_each_entry(f, &a->files, list)
+				seq_printf(m, "  [%u] %s pages:%lld\n", i++,
+					   f->path, (long long)f->nr_pages);
+		}
 	}
 	mutex_unlock(&lb_lock);
 	return 0;
@@ -683,7 +781,7 @@ static void __exit lb_exit(void)
 	remove_proc_entry("iorap_node", NULL);
 	misc_deregister(&lb_miscdev);
 	mutex_lock(&lb_lock);
-	lb_reset();
+	lb_apps_free_all();
 	mutex_unlock(&lb_lock);
 }
 
