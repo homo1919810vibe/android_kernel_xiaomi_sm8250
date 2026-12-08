@@ -1,541 +1,551 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Xiaomi launch boost preread interface: /dev/iorap_dev
+ * mi_iorapd - minimal reimplementation of the Xiaomi launch-boost driver.
  *
- * iorapd (/system_ext/bin/iorapd) is started by init.launch_boost.rc.  Its
- * main() does open("/dev/iorap_dev", O_RDWR); when the package manager is
- * about to launch a package it issues an ioctl asking which file ranges
- * should be faulted in first, then calls
- * posix_fadvise(fd, off, len, POSIX_FADV_WILLNEED) itself from a SCHED_FIFO
- * thread.  All I/O therefore stays in userspace; the driver only answers
- * the query.
+ * The ROM's /system_ext/bin/iorapd talks to a vendor driver this kernel does
+ * not ship.  Without it iorapd exits immediately, init treats the failed pid
+ * write as fatal and the device soft-reboots.
  *
- * Without this node iorapd dies on open() and init restarts it every five
- * seconds, so launch boost never happens.
+ * ABI recovered from the reconstructed vendor source (lb.h, lb_main.c,
+ * lb_cold.c) and corroborated against strings in the shipped lb.ko:
  *
- * Protocol
- * --------
- * Recovered from the iorapd binary and from Xiaomi's vendor lb.ko.
+ *   ioctl, all shaped as _IOWR('L', nr, 0x108), base 0xc1084c01:
+ *     0xc1084c01  LB_COLLECT_START        arg: struct lb_owner
+ *     0xc1084c03  LB_CLEAR                arg: struct lb_owner
+ *     0xc1084c05  LB_LAUNCH_FINISH        arg: struct lb_owner
+ *     0xc1084c06  LB_LAUNCH_ABORT         arg: struct lb_owner
+ *     0xc1084c07  LB_GET_PREREAD_SIZE     arg: struct lb_app_preread_info_size
+ *     0xc1084c08  LB_GET_PREREAD_INFO     arg: struct lb_app_preread_info
+ *     0xc1084c10  LB_PTE_SNAPSHOT         arg: struct lb_owner
+ *     0xc1084c11  LB_PTE_PREREAD          arg: struct lb_owner
+ *     0xc1084c13  LB_PTE_INTERRUPT        arg: struct lb_owner
+ *     0x80044c14  LB_GET_VERSION          arg: u32
  *
- *   Every command is _IOWR('L', nr, 264), nr in 1..19:
+ *   /dev/iorap_dev                read/write, ioctl interface above
+ *   /proc/iorap_node/collect      read-only status
+ *   /proc/iorap_node/hot_collect  read-only status
  *
- *       0xc1084c01 .. 0xc1084c13
- *
- *   nr 1  LB_GET_PREREAD_SIZE   reports the required buffer size
- *   nr 7  LB_GET_PREREAD_INFO   fills header + inline entry array
- *
- *   (nr 7 is confirmed: iorapd builds exactly 0xc1084c07 around the
- *   "LB_GET_PREREAD_INFO" log message.  nr 1 is inferred from lb.ko's
- *   preread_size handler being the only other sizing entry point.)
- *
- *   The argument block begins with a 0x108 byte header:
- *
- *       struct lb_hdr {
- *               u32  reserved;          +0x000
- *               u32  count;             +0x004  driver -> caller
- *               u32  flags;             +0x008
- *               char package[0xFC];     +0x00C  caller -> driver
- *       };                                      total 0x108 = 264
- *
- *   When the header is followed by an inline entry array, each entry is
- *
- *       struct lb_entry {
- *               u8   pad0[0x10];        +0x000
- *               u64  file_size;         +0x010
- *               u64  offset;            +0x018
- *               char path[0x100];       +0x020
- *               u8   pad1[0x08];        +0x120
- *       };                                      total 0x128
- *
- *   lb.ko's size command computes
- *
- *       total = 0x130 + nr_entries * 0x128
- *
- *   which is this header rounded up to 0x130 plus the entry array.  The
- *   caller allocates that much and passes a pointer to it.
- *
- * What this driver reports
- * ------------------------
- * Xiaomi's lb.ko hooks mm/ to record the pages a launch actually touched and
- * replays them next time ("real_timing").  Reimplementing that here would
- * mean porting a whole PTE collection framework plus two GKI vendor hooks
- * that do not exist on 4.19.
- *
- * This driver implements the static variant that the same vendor driver
- * offers and that iorapd logs as "file_sequential": for the requested
- * package it walks /data/app and reports every file a cold start must fault
- * in -- the APKs, the compiled odex/vdex and the native libraries.  Those
- * are where nearly all of a cold start's major faults come from, and it
- * needs nothing outside ordinary vfs helpers.
- *
- * Failure is harmless: when the package cannot be resolved the driver
- * reports count = 0, iorapd logs "no preread info" and skips the preread
- * for that launch, exactly as it does today.
+ * Limitation: the vendor driver hooks the page-cache tracepoints to record
+ * which pages of a file were actually resident, then reports a per-file
+ * bitmap.  Those hooks are not available here, so every candidate file is
+ * reported as fully collected (all bitmap bits set) and iorapd advises the
+ * whole file.  That is whole-file readahead, not page-precise prefetch.
  */
 
-#define pr_fmt(fmt) "iorap_dev: " fmt
+#define pr_fmt(fmt) "mi_iorapd: " fmt
 
-#include <linux/dcache.h>
-#include <linux/file.h>
-#include <linux/fs.h>
-#include <linux/ioctl.h>
 #include <linux/kernel.h>
-#include <linux/miscdevice.h>
 #include <linux/module.h>
-#include <linux/namei.h>
-#include <linux/slab.h>
-#include <linux/stat.h>
-#include <linux/string.h>
-#include <linux/types.h>
+#include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/miscdevice.h>
 #include <linux/uaccess.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/mm.h>
+#include <linux/version.h>
+#include <linux/stat.h>
+#include <linux/namei.h>
+#include <linux/dcache.h>
+#include <linux/timekeeping.h>
+#include <linux/seq_file.h>
+#include <linux/proc_fs.h>
+#include <linux/mutex.h>
+#include <linux/list.h>
+#include <linux/string.h>
+#include <linux/errno.h>
+#include <linux/limits.h>
 
-/* Command range decoded from lb.ko: _IOWR('L', 1..19, 264). */
-#define LB_CMD_FIRST		0xc1084c01u
-#define LB_CMD_LAST		0xc1084c13u
-#define LB_CMD_NR(cmd)		((cmd) & 0xffu)
+/* ------------------------------------------------------------------ */
+/* ABI                                                                 */
+/* ------------------------------------------------------------------ */
 
-#define LB_NR_PREREAD_SIZE	1
-#define LB_NR_PREREAD_INFO	7
+#define LB_IOCTL_BASE		0xc1084c01UL
+#define LB_COLLECT_START	(LB_IOCTL_BASE + 0)
+#define LB_CLEAR		(LB_IOCTL_BASE + 2)
+#define LB_LAUNCH_FINISH	(LB_IOCTL_BASE + 4)
+#define LB_LAUNCH_ABORT		(LB_IOCTL_BASE + 5)
+#define LB_GET_PREREAD_SIZE	(LB_IOCTL_BASE + 6)
+#define LB_GET_PREREAD_INFO	(LB_IOCTL_BASE + 7)
+#define LB_PTE_SNAPSHOT		(LB_IOCTL_BASE + 15)
+#define LB_PTE_PREREAD		(LB_IOCTL_BASE + 16)
+#define LB_PTE_INTERRUPT	(LB_IOCTL_BASE + 18)
+#define LB_GET_VERSION		0x80044c14UL
+#define LB_VERSION		0x30000
 
-/* Header, 0x108 bytes. */
-#define LB_HDR_SIZE		0x108
-#define LB_HDR_PKG_OFF		0x00c
-#define LB_HDR_PKG_MAX		0x0fc
+#define LB_PKG_MAX		256
+#define LB_PATH_MAX		256
+#define LB_MAX_FILES		96
+#define LB_MAX_BUF		(8U * 1024U * 1024U)
+#define LB_MAX_DIR_DEPTH	3
 
-/* Size field reported by the size command lives past the header. */
-#define LB_SIZE_FIELD_OFF	0x110
-#define LB_SIZE_WINDOW		0x118
+struct lb_owner {
+	u32 uid;
+	int pid;
+	char package_name[LB_PKG_MAX];
+};
 
-/* Entry, 0x128 bytes. */
-#define LB_ENTRY_SIZE		0x128
-#define LB_ENTRY_FSIZE_OFF	0x010
-#define LB_ENTRY_OFFSET_OFF	0x018
-#define LB_ENTRY_PATH_OFF	0x020
-#define LB_PATH_MAX		0x100
+struct lb_cmd_app_info {
+	bool is_real_timing;
+	struct lb_owner owner;
+} __attribute__((aligned(8)));
 
-/* Header rounded up to the start of the entry array. */
-#define LB_BUF_BASE		0x130
+struct lb_app_preread_info_size {
+	struct lb_cmd_app_info app_info;
+	size_t info_size;
+} __attribute__((aligned(8)));
 
-#define LB_MAX_ENTRIES		64
-#define LB_MAX_DIR_NAMES	64
+struct lb_file_seq_info {
+	struct timespec64 mtime;
+	unsigned long ino;
+	loff_t nr_pages;
+	char path[LB_PATH_MAX];
+	unsigned int bitmap_longs;
+	unsigned long bitmaps[];
+};
 
-#define LB_APP_ROOT		"/data/app"
+struct lb_real_timing_preread {
+	unsigned int file_nums;
+	unsigned int paths_buffer_size;
+	unsigned int i_mtimes_buffer_size;
+	unsigned int range_nums;
+	unsigned int ranges_buffer_size;
+};
 
-struct lb_hdr {
-	u32  reserved;
-	u32  count;
-	u32  flags;
-	char package[LB_HDR_PKG_MAX];
-} __packed;
+struct lb_app_preread_info {
+	struct lb_cmd_app_info app_info;
+	size_t preread_info_buf_size;
+	union {
+		struct { unsigned int file_num; } file_sequential;
+		struct lb_real_timing_preread real_timing;
+	} __attribute__((aligned(8)));
+};
+
+/* iorapd reads the buffer size straight off the argument */
+#define LB_BUF_SIZE_OFF	offsetof(struct lb_app_preread_info, preread_info_buf_size)
+
+/* ------------------------------------------------------------------ */
+/* state                                                               */
+/* ------------------------------------------------------------------ */
 
 struct lb_file {
+	struct list_head list;
+	struct timespec64 mtime;
+	unsigned long ino;
+	loff_t nr_pages;
+	unsigned int bitmap_longs;
 	char path[LB_PATH_MAX];
-	u64  size;
 };
 
-struct lb_dev {
-	char package[LB_HDR_PKG_MAX + 1];
-	struct lb_file *files;
-	u32 nr_files;
+static DEFINE_MUTEX(lb_lock);
+static char lb_pkg[LB_PKG_MAX];
+static u32 lb_uid;
+static int lb_pid;
+static bool lb_have_app;
+static LIST_HEAD(lb_files);
+static unsigned int lb_nr_files;
+
+/* ------------------------------------------------------------------ */
+/* directory walking                                                   */
+/* ------------------------------------------------------------------ */
+
+enum lb_kind {
+	LB_K_ANY,	/* every regular file */
+	LB_K_APK,	/* *.apk */
+	LB_K_SO,	/* *.so */
 };
 
-/* ------------------------------------------------------------------ */
-/* directory helpers                                                    */
-/* ------------------------------------------------------------------ */
+struct lb_dir_ctx {
+	int (*actor)(struct lb_dir_ctx *c, const char *name, unsigned int type);
+	char dir[PATH_MAX];
+	enum lb_kind kind;
+};
 
-struct lb_dirlist {
+struct lb_iter {
 	struct dir_context ctx;
-	char **names;
-	u32    max;
-	u32    nr;
+	struct lb_dir_ctx *dc;
 };
 
-static int lb_filldir(struct dir_context *ctx, const char *name, int namelen,
-		      loff_t offset, u64 ino, unsigned int d_type)
+static int lb_add_file(const char *path);
+
+static int lb_actor(struct dir_context *ctx, const char *name, int namelen,
+		    loff_t off, u64 ino, unsigned int d_type)
 {
-	struct lb_dirlist *dl = container_of(ctx, struct lb_dirlist, ctx);
-	char *copy;
+	struct lb_iter *it = container_of(ctx, struct lb_iter, ctx);
 
-	if (dl->nr >= dl->max)
-		return 1;		/* stop iterating */
-
-	copy = kstrndup(name, namelen, GFP_KERNEL);
-	if (!copy)
-		return 1;
-
-	dl->names[dl->nr++] = copy;
-	return 0;
+	return it->dc->actor(it->dc, name, d_type);
 }
 
-static int lb_list_dir(const char *path, char **names, u32 max, u32 *nr_out)
+static int lb_list_dir(struct lb_dir_ctx *dc)
 {
-	struct lb_dirlist dl = {
-		.ctx = {
-			.actor = lb_filldir,
-			.pos   = 0,
-		},
-		.names = names,
-		.max   = max,
-		.nr    = 0,
-	};
+	struct lb_iter it;
 	struct file *f;
 	int ret;
 
-	f = filp_open(path, O_RDONLY | O_DIRECTORY, 0);
+	f = filp_open(dc->dir, O_RDONLY | O_DIRECTORY, 0);
 	if (IS_ERR(f))
 		return PTR_ERR(f);
 
-	ret = iterate_dir(f, &dl.ctx);
-	filp_close(f, NULL);
+	it.dc = dc;
+	it.ctx.actor = lb_actor;
+	it.ctx.pos = 0;
 
-	*nr_out = dl.nr;
-
-	/* Returning 1 is our own "buffer full" stop, not an error. */
-	if (ret == 1)
-		ret = 0;
-
+	ret = iterate_dir(f, &it.ctx);
+	fput(f);
 	return ret;
 }
 
-static void lb_free_names(char **names, u32 nr)
+static bool lb_suffix(const char *n, const char *s)
 {
-	u32 i;
+	size_t ln = strlen(n), ls = strlen(s);
 
-	for (i = 0; i < nr; i++)
-		kfree(names[i]);
+	return ln > ls && !strcmp(n + ln - ls, s);
 }
 
-static bool lb_wanted(const char *name)
+static bool lb_wanted(enum lb_kind kind, const char *name)
 {
-	static const char * const suffix[] = {
-		".apk", ".odex", ".vdex", ".art", ".so",
-	};
-	size_t len = strlen(name);
-	int i;
-
-	for (i = 0; i < ARRAY_SIZE(suffix); i++) {
-		size_t sl = strlen(suffix[i]);
-
-		if (len > sl && !strcmp(name + len - sl, suffix[i]))
-			return true;
+	switch (kind) {
+	case LB_K_APK:
+		return lb_suffix(name, ".apk");
+	case LB_K_SO:
+		return lb_suffix(name, ".so");
+	default:
+		return true;
 	}
-	return false;
 }
 
-/*
- * vfs_stat() takes a __user path, which is useless here, so go through
- * kern_path() + vfs_getattr() instead.
- */
-static u64 lb_size_of(const char *path)
+static int lb_actor_add(struct lb_dir_ctx *c, const char *name, unsigned int type)
 {
-	struct kstat st;
-	struct path p;
-	u64 size = 0;
+	char path[PATH_MAX];
 
-	if (kern_path(path, LOOKUP_FOLLOW, &p))
+	if (!(type == DT_REG || type == DT_UNKNOWN))
+		return 0;
+	if (!lb_wanted(c->kind, name))
+		return 0;
+	snprintf(path, sizeof(path), "%s/%s", c->dir, name);
+	lb_add_file(path);
+	return 0;
+}
+
+/* <pkg>/<sub>/arm64 */
+static void lb_scan_arch(const char *parent, const char *sub)
+{
+	struct lb_dir_ctx dc;
+	char dir[PATH_MAX];
+
+	snprintf(dir, sizeof(dir), "%s/%s/arm64", parent, sub);
+	dc.actor = lb_actor_add;
+	dc.kind = LB_K_ANY;
+	strscpy(dc.dir, dir, PATH_MAX);
+	lb_list_dir(&dc);
+}
+
+/* <pkg>-<suffix> directory */
+static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int type)
+{
+	char dir[PATH_MAX];
+	const char *dash;
+	size_t plen;
+
+	if (!(type == DT_DIR || type == DT_UNKNOWN))
+		return 0;
+	dash = strchr(name, '-');
+	if (!dash)
+		return 0;
+	plen = dash - name;
+	if (plen != strlen(lb_pkg) || strncmp(name, lb_pkg, plen))
 		return 0;
 
-	if (!vfs_getattr(&p, &st, STATX_SIZE, 0) && S_ISREG(st.mode))
-		size = (u64)st.size;
+	snprintf(dir, sizeof(dir), "%s/%s", c->dir, name);
 
+	/* base.apk / split_config.*.apk live directly here */
+	{
+		struct lb_dir_ctx dc;
+
+		dc.actor = lb_actor_add;
+		dc.kind = LB_K_APK;
+		strscpy(dc.dir, dir, PATH_MAX);
+		lb_list_dir(&dc);
+	}
+
+	/* compiled code and libraries */
+	lb_scan_arch(dir, "oat");
+	lb_scan_arch(dir, "lib");
+	return 0;
+}
+
+/* /data/app/~~<hash>==/ */
+static int lb_actor_hash(struct lb_dir_ctx *c, const char *name, unsigned int type)
+{
+	struct lb_dir_ctx dc;
+
+	if (!(type == DT_DIR || type == DT_UNKNOWN))
+		return 0;
+
+	dc.actor = lb_actor_pkg;
+	snprintf(dc.dir, sizeof(dc.dir), "%s/%s", c->dir, name);
+	lb_list_dir(&dc);
+	return 0;
+}
+
+static int lb_add_file(const char *path)
+{
+	struct lb_file *e;
+	struct kstat st;
+	struct path p;
+	loff_t pages;
+	int ret;
+
+	if (lb_nr_files >= LB_MAX_FILES)
+		return 0;
+	if (strlen(path) >= LB_PATH_MAX)
+		return 0;
+
+	ret = kern_path(path, LOOKUP_FOLLOW, &p);
+	if (ret)
+		return 0;
+	ret = vfs_getattr(&p, &st, STATX_SIZE | STATX_INO | STATX_MTIME, 0);
 	path_put(&p);
-	return size;
-}
+	if (ret || !S_ISREG(st.mode))
+		return 0;
 
-static void lb_add_file(struct lb_dev *dev, const char *path)
-{
-	size_t len = strlen(path);
-	u64 size;
+	pages = DIV_ROUND_UP_ULL((u64)st.size, PAGE_SIZE);
+	if (pages <= 0)
+		return 0;
 
-	if (dev->nr_files >= LB_MAX_ENTRIES)
-		return;
-	if (len >= LB_PATH_MAX)
-		return;
-
-	size = lb_size_of(path);
-	if (!size)
-		return;
-
-	strcpy(dev->files[dev->nr_files].path, path);
-	dev->files[dev->nr_files].size = size;
-	dev->nr_files++;
-}
-
-/* Scan one directory and add every wanted regular file to dev. */
-static void lb_scan_into(struct lb_dev *dev, const char *dir)
-{
-	char **names;
-	u32 nr = 0;
-	u32 i;
-
-	names = kcalloc(LB_MAX_DIR_NAMES, sizeof(char *), GFP_KERNEL);
-	if (!names)
-		return;
-
-	if (!lb_list_dir(dir, names, LB_MAX_DIR_NAMES, &nr)) {
-		for (i = 0; i < nr; i++) {
-			char full[320];
-
-			if (!lb_wanted(names[i]))
-				continue;
-			snprintf(full, sizeof(full), "%s/%s", dir, names[i]);
-			lb_add_file(dev, full);
-		}
-	}
-
-	lb_free_names(names, nr);
-	kfree(names);
-}
-
-/*
- * Locate /data/app/~~<hash>==/<package>-<hash>/ and collect its files.
- *
- * /data/app holds two levels of indirection:
- *
- *	/data/app/~~0excd1jxWal85AOFYRbjQQ==/com.miui.home-NzFJKiGTE10x2vC9VWWF2Q==/
- *	    base.apk
- *	    split_*.apk
- *	    lib/arm64/<name>.so
- *	    oat/arm64/<name>.odex, <name>.vdex
- *
- * The hash components are not derivable, so both levels are scanned for the
- * "<package>-" prefix that installd uses when it creates the directory.
- */
-static void lb_collect(struct lb_dev *dev)
-{
-	char **tops;
-	u32 nr_tops = 0;
-	u32 i, j;
-	char prefix[LB_HDR_PKG_MAX + 2];
-
-	dev->nr_files = 0;
-	if (!dev->package[0])
-		return;
-
-	tops = kcalloc(LB_MAX_DIR_NAMES, sizeof(char *), GFP_KERNEL);
-	if (!tops)
-		return;
-
-	if (lb_list_dir(LB_APP_ROOT, tops, LB_MAX_DIR_NAMES, &nr_tops)) {
-		lb_free_names(tops, nr_tops);
-		kfree(tops);
-		return;
-	}
-
-	snprintf(prefix, sizeof(prefix), "%s-", dev->package);
-
-	for (i = 0; i < nr_tops && !dev->nr_files; i++) {
-		char stage[256];
-		char **subs;
-		u32 nr_subs = 0;
-
-		if (strncmp(tops[i], "~~", 2))
-			continue;
-
-		snprintf(stage, sizeof(stage), LB_APP_ROOT "/%s", tops[i]);
-
-		subs = kcalloc(LB_MAX_DIR_NAMES, sizeof(char *), GFP_KERNEL);
-		if (!subs)
-			continue;
-
-		if (lb_list_dir(stage, subs, LB_MAX_DIR_NAMES, &nr_subs)) {
-			lb_free_names(subs, nr_subs);
-			kfree(subs);
-			continue;
-		}
-
-		for (j = 0; j < nr_subs && !dev->nr_files; j++) {
-			char dir[256];
-			char sub[288];
-
-			if (strncmp(subs[j], prefix, strlen(prefix)))
-				continue;
-
-			snprintf(dir, sizeof(dir), "%s/%s", stage, subs[j]);
-
-			/* base.apk and split_*.apk */
-			lb_scan_into(dev, dir);
-
-			/* native libraries */
-			snprintf(sub, sizeof(sub), "%s/lib/arm64", dir);
-			lb_scan_into(dev, sub);
-
-			/* ahead-of-time compiled code */
-			snprintf(sub, sizeof(sub), "%s/oat/arm64", dir);
-			lb_scan_into(dev, sub);
-		}
-
-		lb_free_names(subs, nr_subs);
-		kfree(subs);
-	}
-
-	lb_free_names(tops, nr_tops);
-	kfree(tops);
-
-	pr_debug("%s: %u files\n", dev->package, dev->nr_files);
-}
-
-/* ------------------------------------------------------------------ */
-/* ioctl handlers                                                       */
-/* ------------------------------------------------------------------ */
-
-static int lb_read_hdr(struct lb_dev *dev, const void __user *arg,
-		       struct lb_hdr *hdr)
-{
-	if (copy_from_user(hdr, arg, LB_HDR_SIZE))
-		return -EFAULT;
-
-	hdr->package[LB_HDR_PKG_MAX - 1] = '\0';
-
-	if (strncmp(dev->package, hdr->package, LB_HDR_PKG_MAX)) {
-		strncpy(dev->package, hdr->package, LB_HDR_PKG_MAX);
-		dev->package[LB_HDR_PKG_MAX] = '\0';
-		lb_collect(dev);
-	}
-
-	return 0;
-}
-
-static int lb_preread_size(struct lb_dev *dev, void __user *arg)
-{
-	struct lb_hdr hdr;
-	u8 win[LB_SIZE_WINDOW];
-	u64 size;
-	int ret;
-
-	ret = lb_read_hdr(dev, arg, &hdr);
-	if (ret)
-		return ret;
-
-	size = LB_BUF_BASE + (u64)dev->nr_files * LB_ENTRY_SIZE;
-
-	memset(win, 0, sizeof(win));
-	hdr.count = dev->nr_files;
-	hdr.flags = 0;
-	hdr.reserved = 0;
-	memcpy(win, &hdr, LB_HDR_SIZE);
-	memcpy(win + LB_SIZE_FIELD_OFF, &size, sizeof(size));
-
-	if (copy_to_user(arg, win, sizeof(win)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static int lb_preread_info(struct lb_dev *dev, void __user *arg)
-{
-	struct lb_hdr hdr;
-	size_t total;
-	u8 *buf;
-	u32 i;
-	int ret;
-
-	ret = lb_read_hdr(dev, arg, &hdr);
-	if (ret)
-		return ret;
-
-	total = LB_BUF_BASE + (size_t)dev->nr_files * LB_ENTRY_SIZE;
-
-	buf = vzalloc(total);
-	if (!buf)
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e)
 		return -ENOMEM;
 
-	hdr.count = dev->nr_files;
-	hdr.flags = 0;
-	hdr.reserved = 0;
-	memcpy(buf, &hdr, LB_HDR_SIZE);
+	e->mtime = st.mtime;
+	e->ino = st.ino;
+	e->nr_pages = pages;
+	/* claim every page is resident so iorapd advises the whole file */
+	e->bitmap_longs = DIV_ROUND_UP(pages, 64);
+	strscpy(e->path, path, LB_PATH_MAX);
 
-	for (i = 0; i < dev->nr_files; i++) {
-		u8 *e = buf + LB_BUF_BASE + (size_t)i * LB_ENTRY_SIZE;
-		size_t plen = strlen(dev->files[i].path) + 1;
-		u64 offset = 0;
-
-		if (plen > LB_PATH_MAX)
-			plen = LB_PATH_MAX;
-
-		memcpy(e + LB_ENTRY_FSIZE_OFF, &dev->files[i].size,
-		       sizeof(u64));
-		memcpy(e + LB_ENTRY_OFFSET_OFF, &offset, sizeof(u64));
-		memcpy(e + LB_ENTRY_PATH_OFF, dev->files[i].path, plen);
-	}
-
-	if (copy_to_user(arg, buf, total)) {
-		vfree(buf);
-		return -EFAULT;
-	}
-
-	vfree(buf);
+	list_add_tail(&e->list, &lb_files);
+	lb_nr_files++;
 	return 0;
 }
+
+static void lb_free_files(void)
+{
+	struct lb_file *f, *tmp;
+
+	list_for_each_entry_safe(f, tmp, &lb_files, list) {
+		list_del(&f->list);
+		kfree(f);
+	}
+	lb_nr_files = 0;
+}
+
+static void lb_reset(void)
+{
+	lb_free_files();
+	lb_pkg[0] = '\0';
+	lb_uid = 0;
+	lb_pid = 0;
+	lb_have_app = false;
+}
+
+static void lb_scan_package(void)
+{
+	static const char *roots[] = { "/data/app", "/data/app-private" };
+	struct lb_dir_ctx dc;
+	int i;
+
+	lb_free_files();
+
+	for (i = 0; i < (int)ARRAY_SIZE(roots); i++) {
+		dc.actor = lb_actor_hash;
+		strscpy(dc.dir, roots[i], PATH_MAX);
+		lb_list_dir(&dc);
+		if (lb_nr_files)
+			break;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* report                                                              */
+/* ------------------------------------------------------------------ */
+
+static size_t lb_entry_size(const struct lb_file *f)
+{
+	return sizeof(struct lb_file_seq_info) +
+	       (size_t)f->bitmap_longs * sizeof(unsigned long);
+}
+
+static size_t lb_total_size(void)
+{
+	struct lb_file *f;
+	size_t sz = sizeof(struct lb_app_preread_info);
+
+	list_for_each_entry(f, &lb_files, list)
+		sz += lb_entry_size(f);
+	return sz;
+}
+
+static void lb_fill_info(struct lb_app_preread_info *info)
+{
+	struct lb_file *f;
+	struct lb_file_seq_info *pf;
+	size_t off = sizeof(*info);
+	size_t bytes;
+
+	info->file_sequential.file_num = 0;
+
+	list_for_each_entry(f, &lb_files, list) {
+		bytes = lb_entry_size(f);
+		if (off + bytes > info->preread_info_buf_size)
+			break;
+
+		pf = (struct lb_file_seq_info *)((char *)info + off);
+		memset(pf, 0, bytes);
+		pf->mtime = f->mtime;
+		pf->ino = f->ino;
+		pf->nr_pages = f->nr_pages;
+		strscpy(pf->path, f->path, LB_PATH_MAX);
+		pf->bitmap_longs = f->bitmap_longs;
+		if (f->bitmap_longs)
+			memset(pf->bitmaps, 0xff,
+			       (size_t)f->bitmap_longs * sizeof(unsigned long));
+
+		info->file_sequential.file_num++;
+		off += bytes;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* ioctl                                                               */
+/* ------------------------------------------------------------------ */
 
 static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	struct lb_dev *dev = file->private_data;
+	void __user *argp = (void __user *)arg;
+	struct lb_owner owner;
+	struct lb_app_preread_info_size sz;
+	struct lb_app_preread_info *info;
+	size_t buf_size, need;
+	u32 version;
+	int ret = 0;
 
-	if (cmd < LB_CMD_FIRST || cmd > LB_CMD_LAST)
-		return -ENOTTY;
+	switch (cmd) {
+	case LB_COLLECT_START:
+		if (copy_from_user(&owner, argp, sizeof(owner)))
+			return -EFAULT;
+		owner.package_name[LB_PKG_MAX - 1] = '\0';
+		if (!owner.package_name[0])
+			return -EINVAL;
 
-	switch (LB_CMD_NR(cmd)) {
-	case LB_NR_PREREAD_SIZE:
-		return lb_preread_size(dev, (void __user *)arg);
+		mutex_lock(&lb_lock);
+		lb_reset();
+		strscpy(lb_pkg, owner.package_name, LB_PKG_MAX);
+		lb_uid = owner.uid;
+		lb_pid = owner.pid;
+		lb_have_app = true;
+		lb_scan_package();
+		mutex_unlock(&lb_lock);
 
-	case LB_NR_PREREAD_INFO:
-		return lb_preread_info(dev, (void __user *)arg);
+		pr_info("collect: uid=%u pid=%d pkg=%s files=%u\n",
+			owner.uid, owner.pid, owner.package_name, lb_nr_files);
+		return 0;
+
+	case LB_CLEAR:
+		mutex_lock(&lb_lock);
+		lb_reset();
+		mutex_unlock(&lb_lock);
+		return 0;
+
+	case LB_LAUNCH_FINISH:
+	case LB_LAUNCH_ABORT:
+		return 0;
+
+	case LB_GET_PREREAD_SIZE:
+		if (copy_from_user(&sz, argp, sizeof(sz)))
+			return -EFAULT;
+		sz.app_info.owner.package_name[LB_PKG_MAX - 1] = '\0';
+
+		mutex_lock(&lb_lock);
+		/* vendor semantics: -1 unknown app, -2 known but no files */
+		if (!lb_have_app ||
+		    strcmp(sz.app_info.owner.package_name, lb_pkg)) {
+			mutex_unlock(&lb_lock);
+			return -1;
+		}
+		if (list_empty(&lb_files)) {
+			mutex_unlock(&lb_lock);
+			return -2;
+		}
+		need = lb_total_size();
+		if (need > LB_MAX_BUF) {
+			mutex_unlock(&lb_lock);
+			return -ENOMEM;
+		}
+		sz.info_size = need;
+		mutex_unlock(&lb_lock);
+
+		if (copy_to_user(argp, &sz, sizeof(sz)))
+			return -EFAULT;
+		return 0;
+
+	case LB_GET_PREREAD_INFO:
+		if (get_user(buf_size,
+			     (unsigned long __user *)(arg + LB_BUF_SIZE_OFF)))
+			return -EFAULT;
+		if (!buf_size || buf_size > LB_MAX_BUF)
+			return -EINVAL;
+
+		info = vmalloc(buf_size);
+		if (!info)
+			return -ENOMEM;
+
+		if (copy_from_user(info, argp, sizeof(*info))) {
+			vfree(info);
+			return -EFAULT;
+		}
+		info->app_info.owner.package_name[LB_PKG_MAX - 1] = '\0';
+		info->preread_info_buf_size = buf_size;
+
+		mutex_lock(&lb_lock);
+		if (!lb_have_app) {
+			mutex_unlock(&lb_lock);
+			vfree(info);
+			return -1;
+		}
+		lb_fill_info(info);
+		mutex_unlock(&lb_lock);
+
+		need = lb_total_size();
+		if (need > buf_size)
+			need = buf_size;
+		if (copy_to_user(argp, info, need))
+			ret = -EFAULT;
+		vfree(info);
+		return ret;
+
+	case LB_GET_VERSION:
+		version = LB_VERSION;
+		if (copy_to_user(argp, &version, sizeof(version)))
+			return -EFAULT;
+		return 0;
+
+	case LB_PTE_SNAPSHOT:
+	case LB_PTE_PREREAD:
+	case LB_PTE_INTERRUPT:
+		/* page-table collection is not implemented */
+		return 0;
 
 	default:
-		/*
-		 * The remaining numbers belong to the vendor PTE collector
-		 * (snapshot / preread / interrupt / clear).  ENOTTY makes
-		 * iorapd treat that engine as absent and fall back to the
-		 * sequential path implemented above.
-		 */
-		return -ENOTTY;
+		return -ENOIOCTLCMD;
 	}
-}
-
-/* ------------------------------------------------------------------ */
-/* device                                                               */
-/* ------------------------------------------------------------------ */
-
-static int lb_open(struct inode *inode, struct file *file)
-{
-	struct lb_dev *dev;
-
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
-	if (!dev)
-		return -ENOMEM;
-
-	dev->files = kcalloc(LB_MAX_ENTRIES, sizeof(struct lb_file),
-			     GFP_KERNEL);
-	if (!dev->files) {
-		kfree(dev);
-		return -ENOMEM;
-	}
-
-	file->private_data = dev;
-	return 0;
-}
-
-static int lb_release(struct inode *inode, struct file *file)
-{
-	struct lb_dev *dev = file->private_data;
-
-	if (dev) {
-		kfree(dev->files);
-		kfree(dev);
-	}
-	file->private_data = NULL;
-	return 0;
 }
 
 static const struct file_operations lb_fops = {
 	.owner		= THIS_MODULE,
-	.llseek		= no_llseek,
-	.open		= lb_open,
-	.release	= lb_release,
 	.unlocked_ioctl	= lb_ioctl,
 	.compat_ioctl	= lb_ioctl,
+	.llseek		= noop_llseek,
 };
 
 static struct miscdevice lb_miscdev = {
@@ -545,28 +555,119 @@ static struct miscdevice lb_miscdev = {
 	.mode	= 0666,
 };
 
+/* ------------------------------------------------------------------ */
+/* proc status nodes                                                   */
+/* ------------------------------------------------------------------ */
+
+static int lb_collect_show(struct seq_file *m, void *v)
+{
+	struct lb_file *f;
+	unsigned int i = 0;
+
+	mutex_lock(&lb_lock);
+	seq_printf(m, "iorap version: %u.%u.%u\n", 3, 0, 0);
+	seq_printf(m, "mi_iorapd: file_sequential mode, apps: %u\n",
+		   lb_have_app ? 1U : 0U);
+	if (!lb_have_app || list_empty(&lb_files)) {
+		seq_puts(m, "file sequential collect app is empty\n");
+	} else {
+		seq_printf(m, "app:%s, uid:%u, file num: %u\n",
+			   lb_pkg, lb_uid, lb_nr_files);
+		list_for_each_entry(f, &lb_files, list)
+			seq_printf(m, "[%u] %s pages:%lld\n", i++, f->path,
+				   (long long)f->nr_pages);
+	}
+	mutex_unlock(&lb_lock);
+	return 0;
+}
+
+static int lb_collect_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lb_collect_show, NULL);
+}
+
+static const struct file_operations lb_collect_fops = {
+	.owner		= THIS_MODULE,
+	.open		= lb_collect_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int lb_hot_collect_show(struct seq_file *m, void *v)
+{
+	seq_puts(m, "mi_iorapd: hot collect not implemented\n");
+	return 0;
+}
+
+static int lb_hot_collect_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lb_hot_collect_show, NULL);
+}
+
+static const struct file_operations lb_hot_collect_fops = {
+	.owner		= THIS_MODULE,
+	.open		= lb_hot_collect_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static struct proc_dir_entry *lb_proc_dir;
+
+/* ------------------------------------------------------------------ */
+/* init                                                                */
+/* ------------------------------------------------------------------ */
+
 static int __init lb_init(void)
 {
 	int ret;
 
 	ret = misc_register(&lb_miscdev);
 	if (ret) {
-		pr_err("failed to register /dev/%s: %d\n",
-		       lb_miscdev.name, ret);
+		pr_err("misc_register failed: %d\n", ret);
 		return ret;
 	}
 
-	pr_info("registered /dev/%s (minor %d)\n",
+	lb_proc_dir = proc_mkdir("iorap_node", NULL);
+	if (!lb_proc_dir) {
+		pr_err("proc_mkdir iorap_node failed\n");
+		goto err_misc;
+	}
+	if (!proc_create("collect", 0444, lb_proc_dir, &lb_collect_fops)) {
+		pr_err("proc_create collect failed\n");
+		goto err_dir;
+	}
+	if (!proc_create("hot_collect", 0444, lb_proc_dir,
+			 &lb_hot_collect_fops)) {
+		pr_err("proc_create hot_collect failed\n");
+		remove_proc_entry("collect", lb_proc_dir);
+		goto err_dir;
+	}
+
+	pr_info("registered /dev/%s minor %d, /proc/iorap_node, version 3.0.0\n",
 		lb_miscdev.name, lb_miscdev.minor);
 	return 0;
+
+err_dir:
+	remove_proc_entry("iorap_node", NULL);
+err_misc:
+	misc_deregister(&lb_miscdev);
+	return -ENOMEM;
 }
-module_init(lb_init);
 
 static void __exit lb_exit(void)
 {
+	remove_proc_entry("hot_collect", lb_proc_dir);
+	remove_proc_entry("collect", lb_proc_dir);
+	remove_proc_entry("iorap_node", NULL);
 	misc_deregister(&lb_miscdev);
+	mutex_lock(&lb_lock);
+	lb_reset();
+	mutex_unlock(&lb_lock);
 }
-module_exit(lb_exit);
 
-MODULE_DESCRIPTION("Xiaomi launch boost preread interface");
-MODULE_LICENSE("GPL v2");
+module_init(lb_init);
+module_exit(lb_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Xiaomi launch-boost (iorap) compatibility driver");
