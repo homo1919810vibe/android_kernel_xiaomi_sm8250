@@ -73,95 +73,23 @@ mkdir -p "$CCACHE_DIR"
 # ==========================================
 if [ "$ENABLE_KSU" -eq 1 ]; then
     echo "==========================================="
-    echo " [*] Initializing SukiSU-Nova Setup"
+    echo " [*] Initializing BakaSU Setup"
     echo "==========================================="
     rm -rf KernelSU
-    echo "[*] Cloning SukiSU-Nova..."
-    git clone --depth=1 https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
-    # 4.19 predates MODULE_IMPORT_NS(); drop those lines or the module
-    # build fails with "type specifier missing".
-    grep -rl "MODULE_IMPORT_NS" KernelSU/kernel 2>/dev/null | \
-        xargs -r sed -i '/^MODULE_IMPORT_NS(/d'
-    # file_wrapper uses iopoll/remap_file_range, which only exist on 5.0+.
-    # Swap it for a stub so the rest of the module still links.
-    if [ -f KernelSU/kernel/infra/file_wrapper.c ]; then
-        sed -i 's|infra/file_wrapper\.o|infra/file_wrapper_stub.o|' KernelSU/kernel/Kbuild
-        cat > KernelSU/kernel/infra/file_wrapper_stub.c <<'KSU_STUB'
-#include <linux/errno.h>
-#include <linux/kernel.h>
-#include "file_wrapper.h"
-int ksu_install_file_wrapper(int fd) { (void)fd; return -EOPNOTSUPP; }
-void ksu_file_wrapper_init(void) { }
-KSU_STUB
-        echo "[!] file_wrapper replaced by a 4.19 stub."
-    fi
-    # seccomp_cache mirrors the private layout of struct seccomp_filter and
-    # needs SECCOMP_ARCH_NATIVE_NR (5.9+).  Stub it out: both entry points
-    # return void and only speed up seccomp, root works without them.
-    if [ -f KernelSU/kernel/infra/seccomp_cache.c ]; then
-        sed -i 's|infra/seccomp_cache\.o|infra/seccomp_cache_stub.o|' KernelSU/kernel/Kbuild
-        cat > KernelSU/kernel/infra/seccomp_cache_stub.c <<'KSU_SC'
-#include <linux/types.h>
-struct seccomp_filter;
-void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr)
-{ (void)filter; (void)nr; }
-void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
-{ (void)filter; (void)nr; }
-KSU_SC
-        echo "[!] seccomp_cache replaced by a 4.19 stub."
-    fi
-    # uapi/linux/mount.h was split out in 5.2; 4.19 keeps MS_* in
-    # linux/mount.h, which is all the file needs.
-    sed -i 's|#include <uapi/linux/mount.h>|#include <linux/mount.h>|' \
-        KernelSU/kernel/infra/su_mount_ns.c 2>/dev/null || true
-    # fsnotify_ops.handle_inode_event only exists on 5.9+; 4.19 has the
-    # older handle_event signature.  Stub the observer: it only tracks
-    # package add/remove so the manager can be restarted, root is fine.
-    if [ -f KernelSU/kernel/manager/pkg_observer.c ]; then
-        sed -i 's|manager/pkg_observer\.o|manager/pkg_observer_stub.o|' KernelSU/kernel/Kbuild
-        cat > KernelSU/kernel/manager/pkg_observer_stub.c <<'KSU_PO'
-#include <linux/init.h>
-int ksu_observer_init(void) { return 0; }
-void ksu_observer_exit(void) { }
-KSU_PO
-        echo "[!] pkg_observer replaced by a 4.19 stub."
-    fi
-    # TWA_RESUME arrived in 5.8; 4.19 task_work_add() takes only two args.
-    # put_task_struct() also needs sched/task.h on this tree.
-    AL=KernelSU/kernel/policy/allowlist.c
-    if [ -f "$AL" ]; then
-        sed -i 's|task_work_add(tsk, cb, TWA_RESUME)|task_work_add(tsk, cb, true)|' "$AL"
-        grep -q 'linux/sched/task.h' "$AL" || \
-            sed -i '/#include <linux\/kref.h>/a #include <linux/sched/task.h>' "$AL"
-    fi
-    # 4.19: current->seccomp has no filter_count (added 5.9).
-    AP=KernelSU/kernel/policy/app_profile.c
-    if [ -f "$AP" ]; then
-        sed -i 's@^\( *\)atomic_set(&current->seccomp.filter_count, 0);@\1#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)\n\1atomic_set(\&current->seccomp.filter_count, 0);\n\1#endif@' "$AP"
-    fi
-    # 4.19: task_work_add() takes bool, not TWA_*.
-    for f in KernelSU/kernel/supercall/supercall.c KernelSU/kernel/policy/allowlist.c; do
-        [ -f "$f" ] && sed -i 's/TWA_RESUME/true/g' "$f"
-    done
-    # 4.19: path_mount() arrived in 5.12 and do_mount() takes a __user path;
-    # skip the mount-propagation change in global mount-ns mode.
+    echo "[*] Cloning BakaSU..."
+    git clone --depth=1 https://github.com/Baka-SU/BakaSU KernelSU
+
     SMN=KernelSU/kernel/infra/su_mount_ns.c
     if [ -f "$SMN" ]; then
+        # uapi/linux/mount.h was only split out in 5.2; 4.19 keeps MS_*
+        # in linux/mount.h.
+        sed -i 's|#include <uapi/linux/mount.h>|#include <linux/mount.h>|' "$SMN"
+        # path_mount() arrived in 5.12 and do_mount() takes a __user path,
+        # so skip the mount-propagation change on old kernels.
         sed -i 's#int pm_ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);#int pm_ret = 0; /* 4.19: no path_mount() */#' "$SMN"
     fi
-    # cpu_spoof pokes clocksource.vdso_clock_mode and VDSO_CLOCKMODE_ARCHTIMER,
-    # neither of which exists on 4.19.  Stub it: the extension only spoofs
-    # the reported CPU model, root does not depend on it.
-    if [ -f KernelSU/kernel/extension/cpu_spoof.c ]; then
-        sed -i 's|extension/cpu_spoof\.o|extension/cpu_spoof_stub.o|' KernelSU/kernel/Kbuild
-        cat > KernelSU/kernel/extension/cpu_spoof_stub.c <<'KSU_CS'
-#include <linux/errno.h>
-#include <linux/types.h>
-int ksu_extension_cpu_spoof_io(u32 id, void __user *raw)
-{ (void)id; (void)raw; return -EOPNOTSUPP; }
-KSU_CS
-        echo "[!] cpu_spoof replaced by a 4.19 stub."
-    fi
+    echo "[+] BakaSU compat adjustments applied."
+
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
@@ -169,7 +97,7 @@ KSU_CS
         printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
     grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
         sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-    echo "[+] SukiSU-Nova setup finished."
+    echo "[+] BakaSU setup finished."
 fi
 
 # ==========================================
