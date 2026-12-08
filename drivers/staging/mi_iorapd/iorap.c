@@ -146,6 +146,12 @@ static bool lb_have_app;
 static LIST_HEAD(lb_files);
 static unsigned int lb_nr_files;
 
+/* diagnostics, surfaced through /proc/iorap_node/collect */
+static atomic_t lb_size_calls = ATOMIC_INIT(0);
+static atomic_t lb_info_calls = ATOMIC_INIT(0);
+static atomic_t lb_entries_sent = ATOMIC_INIT(0);
+static atomic_t lb_collect_calls = ATOMIC_INIT(0);
+
 /* ------------------------------------------------------------------ */
 /* directory walking                                                   */
 /* ------------------------------------------------------------------ */
@@ -448,6 +454,7 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		lb_scan_package();
 		mutex_unlock(&lb_lock);
 
+		atomic_inc(&lb_collect_calls);
 		pr_info("collect: uid=%u pid=%d pkg=%s files=%u\n",
 			owner.uid, owner.pid, owner.package_name, lb_nr_files);
 		return 0;
@@ -484,6 +491,9 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -ENOMEM;
 		}
 		sz.info_size = need;
+		if (atomic_inc_return(&lb_size_calls) <= 5)
+			pr_info("size: pkg=%s need=%zu\n",
+				sz.app_info.owner.package_name, need);
 		mutex_unlock(&lb_lock);
 
 		if (copy_to_user(argp, &sz, sizeof(sz)))
@@ -515,6 +525,12 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -1;
 		}
 		lb_fill_info(info);
+		atomic_inc(&lb_info_calls);
+		atomic_add(info->file_sequential.file_num, &lb_entries_sent);
+		if (atomic_read(&lb_info_calls) <= 5)
+			pr_info("info: pkg=%s files=%u\n",
+				info->app_info.owner.package_name,
+				info->file_sequential.file_num);
 		mutex_unlock(&lb_lock);
 
 		need = lb_total_size();
@@ -569,6 +585,9 @@ static int lb_collect_show(struct seq_file *m, void *v)
 	seq_printf(m, "iorap version: %u.%u.%u\n", 3, 0, 0);
 	seq_printf(m, "mi_iorapd: file_sequential mode, apps: %u\n",
 		   lb_have_app ? 1U : 0U);
+	seq_printf(m, "calls: collect=%d size=%d info=%d, entries_sent=%d\n",
+		   atomic_read(&lb_collect_calls), atomic_read(&lb_size_calls),
+		   atomic_read(&lb_info_calls), atomic_read(&lb_entries_sent));
 	if (!lb_have_app || list_empty(&lb_files)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {
