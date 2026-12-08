@@ -82,6 +82,19 @@ if [ "$ENABLE_KSU" -eq 1 ]; then
     # build fails with "type specifier missing".
     grep -rl "MODULE_IMPORT_NS" KernelSU/kernel 2>/dev/null | \
         xargs -r sed -i '/^MODULE_IMPORT_NS(/d'
+    # file_wrapper uses iopoll/remap_file_range, which only exist on 5.0+.
+    # Swap it for a stub so the rest of the module still links.
+    if [ -f KernelSU/kernel/infra/file_wrapper.c ]; then
+        sed -i 's|infra/file_wrapper\.o|infra/file_wrapper_stub.o|' KernelSU/kernel/Kbuild
+        cat > KernelSU/kernel/infra/file_wrapper_stub.c <<'KSU_STUB'
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include "file_wrapper.h"
+int ksu_install_file_wrapper(int fd) { (void)fd; return -EOPNOTSUPP; }
+void ksu_file_wrapper_init(void) { }
+KSU_STUB
+        echo "[!] file_wrapper replaced by a 4.19 stub."
+    fi
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
