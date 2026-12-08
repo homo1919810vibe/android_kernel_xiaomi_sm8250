@@ -149,6 +149,19 @@ KSU_PO
     if [ -f "$SMN" ]; then
         sed -i 's#int pm_ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);#int pm_ret = 0; /* 4.19: no path_mount() */#' "$SMN"
     fi
+    # cpu_spoof pokes clocksource.vdso_clock_mode and VDSO_CLOCKMODE_ARCHTIMER,
+    # neither of which exists on 4.19.  Stub it: the extension only spoofs
+    # the reported CPU model, root does not depend on it.
+    if [ -f KernelSU/kernel/extension/cpu_spoof.c ]; then
+        sed -i 's|extension/cpu_spoof\.o|extension/cpu_spoof_stub.o|' KernelSU/kernel/Kbuild
+        cat > KernelSU/kernel/extension/cpu_spoof_stub.c <<'KSU_CS'
+#include <linux/errno.h>
+#include <linux/types.h>
+int ksu_extension_cpu_spoof_io(u32 id, void __user *raw)
+{ (void)id; (void)raw; return -EOPNOTSUPP; }
+KSU_CS
+        echo "[!] cpu_spoof replaced by a 4.19 stub."
+    fi
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
