@@ -239,10 +239,15 @@ build_target() {
     # 2. KernelSU configurations
     if [ "$ENABLE_KSU" -eq 1 ]; then
         echo "[*] Injecting KernelSU & SUSFS configurations..."
+        # 4.19 has no GKI2 tracepoints, so the default KSU_TRACEPOINT_HOOK
+        # would hook into structures that do not exist.  Manual Hook is the
+        # only mode documented to work from 3.4 through 6.18.
         scripts/config --file "${OUT_DIR}/.config" \
             -e KSU \
             -e THREAD_INFO_IN_TASK \
-            -e KSU_SUSFS
+            -e KSU_SUSFS \
+            -e KSU_MANUAL_HOOK \
+            -d KSU_TRACEPOINT_HOOK
     fi
 
     # 3. MIUI configurations
