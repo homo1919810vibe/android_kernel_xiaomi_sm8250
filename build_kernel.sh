@@ -88,6 +88,13 @@ if [ "$ENABLE_KSU" -eq 1 ]; then
         # so skip the mount-propagation change on old kernels.
         sed -i 's#int pm_ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);#int pm_ret = 0; /* 4.19: no path_mount() */#' "$SMN"
     fi
+    DSP=KernelSU/kernel/supercall/dispatch.c
+    if [ -f "$DSP" ]; then
+        # This tree ships SUSFS v2.3.0, which has no UID-filter commands
+        # (they arrived in 2.4.0).  Drop those two case arms.
+        sed -i '/CMD_SUSFS_SET_SUS_PATH_UID_FILTER/,+3d' "$DSP"
+        sed -i '/CMD_SUSFS_SET_PRIORITY_UID_FILTER/,+3d' "$DSP"
+    fi
     echo "[+] BakaSU compat adjustments applied."
 
     echo "[*] Wiring into drivers/ ..."
