@@ -1559,3 +1559,18 @@ void susfs_init(void) {\
 /* No module exit is needed becuase it should never be a loadable kernel module */
 //void __init susfs_exit(void)
 
+
+/* ----------------------- */
+/* Stubs for susfs v2.4.0 APIs absent from this tree's v2.3.0.
+ * BakaSU calls them; they only implement the newer per-app uid/spath
+ * filters, so the features are simply unavailable here.
+ */
+void susfs_parse_priority_app_strings(void) { }
+void susfs_parse_sus_path_app_strings(void) { }
+
+int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type,
+				     u32 orig_avd_allowed)
+{
+	(void)s_type; (void)t_type; (void)c_type; (void)orig_avd_allowed;
+	return 0;
+}
