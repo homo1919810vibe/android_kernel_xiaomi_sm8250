@@ -162,6 +162,11 @@ static atomic_t lb_size_miss = ATOMIC_INIT(0);
 static atomic_t lb_info_miss = ATOMIC_INIT(0);
 static atomic_t lb_ioctl_calls = ATOMIC_INIT(0);
 static atomic_t lb_pte_calls = ATOMIC_INIT(0);
+static atomic_t lb_pte_snapshot = ATOMIC_INIT(0);
+static atomic_t lb_pte_preread = ATOMIC_INIT(0);
+static atomic_t lb_pte_interrupt = ATOMIC_INIT(0);
+static atomic_t lb_preread_files = ATOMIC_INIT(0);
+static atomic_t lb_preread_bytes = ATOMIC_INIT(0);
 static atomic_t lb_unknown_calls = ATOMIC_INIT(0);
 static u32 lb_last_cmd;
 
@@ -499,6 +504,61 @@ static void lb_fill_info(struct lb_app *app, struct lb_app_preread_info *info)
 }
 
 /* ------------------------------------------------------------------ */
+/* preread                                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * POSIX_FADV_WILLNEED, from uapi/linux/fadvise.h.  Spelled out because the
+ * kernel does not expose that header to modules.
+ */
+#define LB_FADV_WILLNEED	3
+
+/* per-file and per-call caps: the vendor only prereads the pages that were
+ * resident, we cannot tell which those were, so advise the file head instead
+ * of dumping a whole 600 MB apk into the page cache.
+ */
+#define LB_FADV_FILE_CAP	(32LL * 1024 * 1024)
+#define LB_FADV_CALL_CAP	(256LL * 1024 * 1024)
+
+static void lb_preread_app(struct lb_app *app)
+{
+	struct lb_file *f;
+	loff_t budget = LB_FADV_CALL_CAP;
+	unsigned int files = 0;
+	loff_t bytes = 0;
+
+	list_for_each_entry(f, &app->files, list) {
+		struct file *fp;
+		loff_t len;
+
+		if (budget <= 0)
+			break;
+
+		fp = filp_open(f->path, O_RDONLY, 0);
+		if (IS_ERR(fp))
+			continue;
+
+		len = (loff_t)f->nr_pages * PAGE_SIZE;
+		if (len > LB_FADV_FILE_CAP)
+			len = LB_FADV_FILE_CAP;
+		if (len > budget)
+			len = budget;
+
+		vfs_fadvise(fp, 0, len, LB_FADV_WILLNEED);
+		fput(fp);
+
+		files++;
+		bytes += len;
+		budget -= len;
+	}
+
+	atomic_add(files, &lb_preread_files);
+	atomic_add((int)(bytes >> PAGE_SHIFT), &lb_preread_bytes);
+	pr_info("preread: pkg=%s files=%u bytes=%lld\n",
+		app->pkg, files, (long long)bytes);
+}
+
+/* ------------------------------------------------------------------ */
 /* ioctl                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -648,10 +708,29 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 
 	case LB_PTE_SNAPSHOT:
+		atomic_inc(&lb_pte_calls);
+		atomic_inc(&lb_pte_snapshot);
+		return 0;
+
 	case LB_PTE_PREREAD:
+		atomic_inc(&lb_pte_calls);
+		atomic_inc(&lb_pte_preread);
+		if (copy_from_user(&owner, argp, sizeof(owner)))
+			return -EFAULT;
+		owner.package_name[LB_PKG_MAX - 1] = '\0';
+		mutex_lock(&lb_lock);
+		{
+			struct lb_app *app = lb_app_find(owner.package_name);
+
+			if (app)
+				lb_preread_app(app);
+		}
+		mutex_unlock(&lb_lock);
+		return 0;
+
 	case LB_PTE_INTERRUPT:
 		atomic_inc(&lb_pte_calls);
-		/* page-table collection is not implemented */
+		atomic_inc(&lb_pte_interrupt);
 		return 0;
 
 	default:
@@ -693,6 +772,11 @@ static int lb_collect_show(struct seq_file *m, void *v)
 	seq_printf(m, "ioctl: total=%d last=0x%08x pte=%d unknown=%d\n",
 		   atomic_read(&lb_ioctl_calls), READ_ONCE(lb_last_cmd),
 		   atomic_read(&lb_pte_calls), atomic_read(&lb_unknown_calls));
+	seq_printf(m, "pte: snapshot=%d preread=%d interrupt=%d\n",
+		   atomic_read(&lb_pte_snapshot), atomic_read(&lb_pte_preread),
+		   atomic_read(&lb_pte_interrupt));
+	seq_printf(m, "preread: files=%d pages=%d\n",
+		   atomic_read(&lb_preread_files), atomic_read(&lb_preread_bytes));
 	if (list_empty(&lb_apps)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {
