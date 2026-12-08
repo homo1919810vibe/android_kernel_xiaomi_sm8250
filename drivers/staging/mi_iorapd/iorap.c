@@ -78,6 +78,7 @@
 #define LB_MAX_FILES		96
 #define LB_MAX_BUF		(8U * 1024U * 1024U)
 #define LB_MAX_DIR_DEPTH	3
+#define LB_PATHBUF		512
 
 struct lb_owner {
 	u32 uid;
@@ -157,7 +158,7 @@ enum lb_kind {
 
 struct lb_dir_ctx {
 	int (*actor)(struct lb_dir_ctx *c, const char *name, unsigned int type);
-	char dir[PATH_MAX];
+	char dir[LB_PATHBUF];
 	enum lb_kind kind;
 };
 
@@ -216,7 +217,7 @@ static bool lb_wanted(enum lb_kind kind, const char *name)
 
 static int lb_actor_add(struct lb_dir_ctx *c, const char *name, unsigned int type)
 {
-	char path[PATH_MAX];
+	char path[LB_PATHBUF];
 
 	if (!(type == DT_REG || type == DT_UNKNOWN))
 		return 0;
@@ -231,19 +232,19 @@ static int lb_actor_add(struct lb_dir_ctx *c, const char *name, unsigned int typ
 static void lb_scan_arch(const char *parent, const char *sub)
 {
 	struct lb_dir_ctx dc;
-	char dir[PATH_MAX];
+	char dir[LB_PATHBUF];
 
 	snprintf(dir, sizeof(dir), "%s/%s/arm64", parent, sub);
 	dc.actor = lb_actor_add;
 	dc.kind = LB_K_ANY;
-	strscpy(dc.dir, dir, PATH_MAX);
+	strscpy(dc.dir, dir, LB_PATHBUF);
 	lb_list_dir(&dc);
 }
 
 /* <pkg>-<suffix> directory */
 static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int type)
 {
-	char dir[PATH_MAX];
+	char dir[LB_PATHBUF];
 	const char *dash;
 	size_t plen;
 
@@ -264,7 +265,7 @@ static int lb_actor_pkg(struct lb_dir_ctx *c, const char *name, unsigned int typ
 
 		dc.actor = lb_actor_add;
 		dc.kind = LB_K_APK;
-		strscpy(dc.dir, dir, PATH_MAX);
+		strscpy(dc.dir, dir, LB_PATHBUF);
 		lb_list_dir(&dc);
 	}
 
@@ -359,7 +360,7 @@ static void lb_scan_package(void)
 
 	for (i = 0; i < (int)ARRAY_SIZE(roots); i++) {
 		dc.actor = lb_actor_hash;
-		strscpy(dc.dir, roots[i], PATH_MAX);
+		strscpy(dc.dir, roots[i], LB_PATHBUF);
 		lb_list_dir(&dc);
 		if (lb_nr_files)
 			break;
