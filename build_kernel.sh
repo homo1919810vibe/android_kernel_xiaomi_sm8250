@@ -73,11 +73,19 @@ mkdir -p "$CCACHE_DIR"
 # ==========================================
 if [ "$ENABLE_KSU" -eq 1 ]; then
     echo "==========================================="
-    echo " [*] Initializing KernelSU (ReSukiSU) Setup"
+    echo " [*] Initializing SukiSU-Nova Setup"
     echo "==========================================="
-    echo "[*] Downloading and running ReSukiSU remote setup script..."
-    curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
-    echo "[+] KernelSU setup finished."
+    rm -rf KernelSU
+    echo "[*] Cloning SukiSU-Nova..."
+    git clone --depth=1 https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+    echo "[*] Wiring into drivers/ ..."
+    rm -f drivers/kernelsu
+    ln -sf ../KernelSU/kernel drivers/kernelsu
+    grep -q "kernelsu" drivers/Makefile || \
+        printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+    grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+        sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+    echo "[+] SukiSU-Nova setup finished."
 fi
 
 # ==========================================

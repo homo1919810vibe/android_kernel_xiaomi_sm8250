@@ -328,4 +328,12 @@ source "fs/nls/Kconfig"
 source "fs/dlm/Kconfig"
 source "fs/unicode/Kconfig"
 
+config KSU_SUSFS
+	bool "KernelSU addon - SUSFS"
+	depends on KSU
+	default y
+	help
+	  Enable the KernelSU side of susfs4ksu.  The patch that adds
+	  fs/susfs.c and the hooks in fs/ must already be applied.
+
 endmenu
