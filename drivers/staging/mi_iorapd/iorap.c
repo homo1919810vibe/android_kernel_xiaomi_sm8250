@@ -25,11 +25,20 @@
  *   /proc/iorap_node/collect      read-only status
  *   /proc/iorap_node/hot_collect  read-only status
  *
- * Limitation: the vendor driver hooks the page-cache tracepoints to record
- * which pages of a file were actually resident, then reports a per-file
- * bitmap.  Those hooks are not available here, so every candidate file is
- * reported as fully collected (all bitmap bits set) and iorapd advises the
- * whole file.  That is whole-file readahead, not page-precise prefetch.
+ * Collection: the vendor driver hooks the page-cache tracepoints to record
+ * which pages of a file were actually touched, then stores a per-file
+ * bitmap.  Those hooks are not available here, so instead the page cache
+ * itself is sampled: on LAUNCH_FINISH (and on LB_PTE_SNAPSHOT) every file of
+ * the app has its address_space radix tree walked and the resident pages are
+ * recorded.  Preread then advises only those pages, in runs that bridge gaps
+ * of up to 4 pages and split at 128 pages, matching the vendor defaults
+ * g_max_gap_range and g_max_merge_range.
+ *
+ * Bookkeeping is bounded like the vendor does it: page bitmaps share a hard
+ * budget (5 MB, scaled to 1/2048 of RAM and clamped to 2..5 MB) and a file
+ * whose bitmap would not fit is simply skipped, so a 8 GB unit cannot end up
+ * holding the same metadata as a 12 GB one.  Bitmaps are freed on every
+ * re-snapshot, on app eviction and on module exit.
  */
 
 #define pr_fmt(fmt) "mi_iorapd: " fmt
@@ -56,6 +65,7 @@
 #include <linux/errno.h>
 #include <linux/limits.h>
 #include <linux/jiffies.h>
+#include <linux/radix-tree.h>
 #include <linux/moduleparam.h>
 
 /* ------------------------------------------------------------------ */
@@ -137,6 +147,7 @@ struct lb_file {
 	unsigned long ino;
 	loff_t nr_pages;
 	unsigned int bitmap_longs;
+	unsigned long *bitmap;	/* nr_pages bits, NULL = never snapshotted */
 	char path[LB_PATH_MAX];
 };
 
@@ -171,6 +182,14 @@ static atomic_t lb_pte_interrupt = ATOMIC_INIT(0);
 static atomic_t lb_preread_files = ATOMIC_INIT(0);
 static atomic_t lb_preread_bytes = ATOMIC_INIT(0);
 static atomic_t lb_preread_skipped = ATOMIC_INIT(0);
+static atomic_long_t lb_bitmap_bytes = ATOMIC_INIT(0);
+static atomic_t lb_snapshot_calls = ATOMIC_INIT(0);
+
+struct lb_preread_acc {
+	unsigned int files;
+	unsigned long pages;
+};
+static unsigned long lb_bitmap_cap = 5UL * 1024 * 1024;
 static atomic_t lb_unknown_calls = ATOMIC_INIT(0);
 static u32 lb_last_cmd;
 
@@ -356,8 +375,6 @@ static int lb_add_file(struct lb_app *app, const char *path)
 	e->mtime = st.mtime;
 	e->ino = st.ino;
 	e->nr_pages = pages;
-	/* claim every page is resident so iorapd advises the whole file */
-	e->bitmap_longs = DIV_ROUND_UP(pages, 64);
 	strscpy(e->path, path, LB_PATH_MAX);
 
 	list_add_tail(&e->list, &app->files);
@@ -365,11 +382,23 @@ static int lb_add_file(struct lb_app *app, const char *path)
 	return 0;
 }
 
+static void lb_bitmap_free(struct lb_file *f)
+{
+	if (!f->bitmap)
+		return;
+	atomic_long_sub((long)f->bitmap_longs * sizeof(unsigned long),
+			&lb_bitmap_bytes);
+	kfree(f->bitmap);
+	f->bitmap = NULL;
+	f->bitmap_longs = 0;
+}
+
 static void lb_app_free_files(struct lb_app *app)
 {
 	struct lb_file *f, *tmp;
 
 	list_for_each_entry_safe(f, tmp, &app->files, list) {
+		lb_bitmap_free(f);
 		list_del(&f->list);
 		kfree(f);
 	}
@@ -521,23 +550,148 @@ static void lb_fill_info(struct lb_app *app, struct lb_app_preread_info *info)
  * resident, we cannot tell which those were, so advise the file head instead
  * of dumping a whole 600 MB apk into the page cache.
  */
-/* derived from total RAM at init, overridable through module params */
-static u64 lb_file_cap = 32ULL * 1024 * 1024;
-static u64 lb_call_cap = 256ULL * 1024 * 1024;
-static unsigned int lb_file_cap_mb;
-static unsigned int lb_call_cap_mb;
 static unsigned int lb_min_interval_ms = 3000;
+static unsigned int lb_bitmap_cap_kb;	/* 0 = derive from total RAM */
 
-module_param_named(file_cap_mb, lb_file_cap_mb, uint, 0644);
-module_param_named(call_cap_mb, lb_call_cap_mb, uint, 0644);
 module_param_named(min_interval_ms, lb_min_interval_ms, uint, 0644);
+module_param_named(bitmap_cap_kb, lb_bitmap_cap_kb, uint, 0644);
+
+/* snapshot the pages of one file that currently sit in the page cache */
+static void lb_snapshot_file(struct lb_file *f)
+{
+	struct file *fp;
+	struct address_space *mapping;
+	struct radix_tree_iter iter;
+	void **slot;
+	unsigned long *bm;
+	unsigned int longs;
+	size_t bytes;
+
+	if (f->nr_pages <= 0)
+		return;
+
+	longs = DIV_ROUND_UP(f->nr_pages, BITS_PER_LONG);
+	bytes = (size_t)longs * sizeof(unsigned long);
+
+	fp = filp_open(f->path, O_RDONLY, 0);
+	if (IS_ERR(fp))
+		return;
+
+	lb_bitmap_free(f);
+	if (atomic_long_read(&lb_bitmap_bytes) + bytes > lb_bitmap_cap)
+		goto out;
+
+	bm = kzalloc(bytes, GFP_KERNEL);
+	if (!bm)
+		goto out;
+
+	mapping = fp->f_mapping;
+	rcu_read_lock();
+	radix_tree_for_each_slot(slot, &mapping->page_tree, &iter, 0) {
+		if (iter.index >= f->nr_pages)
+			break;
+		__set_bit(iter.index, bm);
+	}
+	rcu_read_unlock();
+
+	f->bitmap = bm;
+	f->bitmap_longs = longs;
+	atomic_long_add((long)bytes, &lb_bitmap_bytes);
+out:
+	fput(fp);
+}
+
+static void lb_snapshot_app(struct lb_app *app)
+{
+	struct lb_file *f;
+	unsigned int files = 0, bitmaps = 0;
+
+	list_for_each_entry(f, &app->files, list) {
+		files++;
+		lb_snapshot_file(f);
+		if (f->bitmap)
+			bitmaps++;
+	}
+
+	atomic_inc(&lb_snapshot_calls);
+	pr_info("snapshot: pkg=%s files=%u bitmaps=%u mem=%ldKB\n",
+		app->pkg, files, bitmaps, atomic_long_read(&lb_bitmap_bytes) >> 10);
+}
+
+/*
+ * Advise only the pages that were resident when the snapshot was taken.
+ * Gaps smaller than LB_RANGE_GAP pages are bridged and a run is split at
+ * LB_RANGE_MAX pages, mirroring the vendor defaults g_max_gap_range = 4
+ * and g_max_merge_range = 128.
+ */
+#define LB_RANGE_GAP	4
+#define LB_RANGE_MAX	128
+
+static void lb_preread_file(struct lb_file *f, struct lb_preread_acc *acc)
+{
+	struct file *fp;
+	unsigned long i, start = 0;
+	bool in_run = false;
+
+	if (!f->bitmap)
+		return;
+
+	fp = filp_open(f->path, O_RDONLY, 0);
+	if (IS_ERR(fp))
+		return;
+
+	for (i = 0; i <= (unsigned long)f->nr_pages; i++) {
+		bool set = (i < (unsigned long)f->nr_pages) &&
+			   test_bit(i, f->bitmap);
+
+		if (set && !in_run) {
+			start = i;
+			in_run = true;
+			continue;
+		}
+		if (in_run && !set) {
+			/* look ahead: bridge a short gap */
+			unsigned long j = i;
+			bool bridged = false;
+
+			while (j + 1 < (unsigned long)f->nr_pages &&
+			       j - i < LB_RANGE_GAP) {
+				j++;
+				if (test_bit(j, f->bitmap)) {
+					bridged = true;
+					break;
+				}
+			}
+			if (bridged) {
+				i = j - 1;
+				continue;
+			}
+
+			{
+				unsigned long end = i;
+				loff_t off, len;
+
+				if (end - start > LB_RANGE_MAX)
+					end = start + LB_RANGE_MAX;
+				off = (loff_t)start * PAGE_SIZE;
+				len = (loff_t)(end - start) * PAGE_SIZE;
+				vfs_fadvise(fp, off, len, LB_FADV_WILLNEED);
+				acc->pages += end - start;
+			}
+			in_run = false;
+			if (i >= (unsigned long)f->nr_pages)
+				break;
+		}
+	}
+
+	fput(fp);
+	acc->files++;
+}
 
 static void lb_preread_app(struct lb_app *app)
 {
 	struct lb_file *f;
-	loff_t budget;
-	unsigned int files = 0;
-	loff_t bytes = 0;
+	struct lb_preread_acc acc = { 0, 0 };
 
 	if (lb_min_interval_ms &&
 	    time_before(jiffies, app->last_preread +
@@ -546,37 +700,14 @@ static void lb_preread_app(struct lb_app *app)
 		return;
 	}
 	app->last_preread = jiffies;
-	budget = (loff_t)lb_call_cap;
 
-	list_for_each_entry(f, &app->files, list) {
-		struct file *fp;
-		loff_t len;
+	list_for_each_entry(f, &app->files, list)
+		lb_preread_file(f, &acc);
 
-		if (budget <= 0)
-			break;
-
-		fp = filp_open(f->path, O_RDONLY, 0);
-		if (IS_ERR(fp))
-			continue;
-
-		len = (loff_t)f->nr_pages * PAGE_SIZE;
-		if (len > (loff_t)lb_file_cap)
-			len = (loff_t)lb_file_cap;
-		if (len > budget)
-			len = budget;
-
-		vfs_fadvise(fp, 0, len, LB_FADV_WILLNEED);
-		fput(fp);
-
-		files++;
-		bytes += len;
-		budget -= len;
-	}
-
-	atomic_add(files, &lb_preread_files);
-	atomic_add((int)(bytes >> PAGE_SHIFT), &lb_preread_bytes);
-	pr_info("preread: pkg=%s files=%u bytes=%lld\n",
-		app->pkg, files, (long long)bytes);
+	atomic_add(acc.files, &lb_preread_files);
+	atomic_add((int)acc.pages, &lb_preread_bytes);
+	pr_info("preread: pkg=%s files=%u pages=%lu\n",
+		app->pkg, acc.files, acc.pages);
 }
 
 /* ------------------------------------------------------------------ */
@@ -636,6 +767,19 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 
 	case LB_LAUNCH_FINISH:
+		if (copy_from_user(&owner, argp, sizeof(owner)))
+			return -EFAULT;
+		owner.package_name[LB_PKG_MAX - 1] = '\0';
+		mutex_lock(&lb_lock);
+		{
+			struct lb_app *app = lb_app_find(owner.package_name);
+
+			if (app)
+				lb_snapshot_app(app);
+		}
+		mutex_unlock(&lb_lock);
+		return 0;
+
 	case LB_LAUNCH_ABORT:
 		return 0;
 
@@ -731,6 +875,17 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case LB_PTE_SNAPSHOT:
 		atomic_inc(&lb_pte_calls);
 		atomic_inc(&lb_pte_snapshot);
+		if (copy_from_user(&owner, argp, sizeof(owner)))
+			return -EFAULT;
+		owner.package_name[LB_PKG_MAX - 1] = '\0';
+		mutex_lock(&lb_lock);
+		{
+			struct lb_app *app = lb_app_find(owner.package_name);
+
+			if (app)
+				lb_snapshot_app(app);
+		}
+		mutex_unlock(&lb_lock);
 		return 0;
 
 	case LB_PTE_PREREAD:
@@ -799,8 +954,10 @@ static int lb_collect_show(struct seq_file *m, void *v)
 	seq_printf(m, "preread: files=%d pages=%d skipped=%d\n",
 		   atomic_read(&lb_preread_files), atomic_read(&lb_preread_bytes),
 		   atomic_read(&lb_preread_skipped));
-	seq_printf(m, "caps: file=%lluMB call=%lluMB interval=%ums\n",
-		   lb_file_cap >> 20, lb_call_cap >> 20, lb_min_interval_ms);
+	seq_printf(m, "snapshot: calls=%d bitmap_mem=%ldKB cap=%luKB\n",
+		   atomic_read(&lb_snapshot_calls),
+		   atomic_long_read(&lb_bitmap_bytes) >> 10, lb_bitmap_cap >> 10);
+	seq_printf(m, "caps: interval=%ums\n", lb_min_interval_ms);
 	if (list_empty(&lb_apps)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {
@@ -885,31 +1042,25 @@ static int __init lb_init(void)
 
 	{
 		unsigned long total_mb = ((unsigned long)totalram_pages << PAGE_SHIFT) >> 20;
-		unsigned int f, c;
+		unsigned int kb;
 
 		if (!total_mb)
 			total_mb = 4096;
-		/* 1/256 of RAM per file, 1/32 per call, clamped to sane bounds */
-		f = total_mb / 256;
-		if (f < 8)
-			f = 8;
-		if (f > 64)
-			f = 64;
-		c = total_mb / 32;
-		if (c < 64)
-			c = 64;
-		if (c > 512)
-			c = 512;
 
-		if (lb_file_cap_mb)
-			f = lb_file_cap_mb;
-		if (lb_call_cap_mb)
-			c = lb_call_cap_mb;
+		/* 1/2048 of RAM for page bitmaps, clamped to 2..5 MB: the
+		 * vendor caps its collected metadata at 0x500000 as well.
+		 */
+		kb = (unsigned int)(total_mb / 2);
+		if (kb < 2048)
+			kb = 2048;
+		if (kb > 5120)
+			kb = 5120;
+		if (lb_bitmap_cap_kb)
+			kb = lb_bitmap_cap_kb;
 
-		lb_file_cap = (u64)f * 1024 * 1024;
-		lb_call_cap = (u64)c * 1024 * 1024;
-		pr_info("ram %luMB -> file cap %uMB, call cap %uMB, interval %ums\n",
-			total_mb, f, c, lb_min_interval_ms);
+		lb_bitmap_cap = (unsigned long)kb * 1024;
+		pr_info("ram %luMB -> bitmap cap %uKB, interval %ums\n",
+			total_mb, kb, lb_min_interval_ms);
 	}
 
 	pr_info("registered /dev/%s minor %d, /proc/iorap_node, version 3.0.0\n",
