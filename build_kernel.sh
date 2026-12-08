@@ -95,6 +95,21 @@ void ksu_file_wrapper_init(void) { }
 KSU_STUB
         echo "[!] file_wrapper replaced by a 4.19 stub."
     fi
+    # seccomp_cache mirrors the private layout of struct seccomp_filter and
+    # needs SECCOMP_ARCH_NATIVE_NR (5.9+).  Stub it out: both entry points
+    # return void and only speed up seccomp, root works without them.
+    if [ -f KernelSU/kernel/infra/seccomp_cache.c ]; then
+        sed -i 's|infra/seccomp_cache\.o|infra/seccomp_cache_stub.o|' KernelSU/kernel/Kbuild
+        cat > KernelSU/kernel/infra/seccomp_cache_stub.c <<'KSU_SC'
+#include <linux/types.h>
+struct seccomp_filter;
+void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr)
+{ (void)filter; (void)nr; }
+void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
+{ (void)filter; (void)nr; }
+KSU_SC
+        echo "[!] seccomp_cache replaced by a 4.19 stub."
+    fi
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
