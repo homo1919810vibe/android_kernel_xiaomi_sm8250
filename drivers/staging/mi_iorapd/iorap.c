@@ -140,7 +140,7 @@ struct lb_file {
 	char path[LB_PATH_MAX];
 };
 
-#define LB_MAX_APPS		16
+#define LB_MAX_APPS		50
 
 struct lb_app {
 	struct list_head node;
