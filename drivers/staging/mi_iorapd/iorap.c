@@ -88,6 +88,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 /* Command range decoded from lb.ko: _IOWR('L', 1..19, 264). */
 #define LB_CMD_FIRST		0xc1084c01u
@@ -295,8 +296,8 @@ static void lb_scan_into(struct lb_dev *dev, const char *dir)
  *	/data/app/~~0excd1jxWal85AOFYRbjQQ==/com.miui.home-NzFJKiGTE10x2vC9VWWF2Q==/
  *	    base.apk
  *	    split_*.apk
- *	    lib/arm64/*.so
- *	    oat/arm64/*.odex, *.vdex
+ *	    lib/arm64/<name>.so
+ *	    oat/arm64/<name>.odex, <name>.vdex
  *
  * The hash components are not derivable, so both levels are scanned for the
  * "<package>-" prefix that installd uses when it creates the directory.
@@ -436,7 +437,7 @@ static int lb_preread_info(struct lb_dev *dev, void __user *arg)
 
 	total = LB_BUF_BASE + (size_t)dev->nr_files * LB_ENTRY_SIZE;
 
-	buf = kvzalloc(total, GFP_KERNEL);
+	buf = vzalloc(total);
 	if (!buf)
 		return -ENOMEM;
 
@@ -460,11 +461,11 @@ static int lb_preread_info(struct lb_dev *dev, void __user *arg)
 	}
 
 	if (copy_to_user(arg, buf, total)) {
-		kvfree(buf);
+		vfree(buf);
 		return -EFAULT;
 	}
 
-	kvfree(buf);
+	vfree(buf);
 	return 0;
 }
 
