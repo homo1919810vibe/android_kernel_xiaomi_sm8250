@@ -160,6 +160,10 @@ static atomic_t lb_entries_sent = ATOMIC_INIT(0);
 static atomic_t lb_collect_calls = ATOMIC_INIT(0);
 static atomic_t lb_size_miss = ATOMIC_INIT(0);
 static atomic_t lb_info_miss = ATOMIC_INIT(0);
+static atomic_t lb_ioctl_calls = ATOMIC_INIT(0);
+static atomic_t lb_pte_calls = ATOMIC_INIT(0);
+static atomic_t lb_unknown_calls = ATOMIC_INIT(0);
+static u32 lb_last_cmd;
 
 /* ------------------------------------------------------------------ */
 /* directory walking                                                   */
@@ -508,6 +512,9 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	u32 version;
 	int ret = 0;
 
+	atomic_inc(&lb_ioctl_calls);
+	WRITE_ONCE(lb_last_cmd, cmd);
+
 	switch (cmd) {
 	case LB_COLLECT_START:
 		if (copy_from_user(&owner, argp, sizeof(owner)))
@@ -643,10 +650,12 @@ static long lb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case LB_PTE_SNAPSHOT:
 	case LB_PTE_PREREAD:
 	case LB_PTE_INTERRUPT:
+		atomic_inc(&lb_pte_calls);
 		/* page-table collection is not implemented */
 		return 0;
 
 	default:
+		atomic_inc(&lb_unknown_calls);
 		return -ENOIOCTLCMD;
 	}
 }
@@ -681,6 +690,9 @@ static int lb_collect_show(struct seq_file *m, void *v)
 		   atomic_read(&lb_info_calls), atomic_read(&lb_size_miss),
 		   atomic_read(&lb_info_miss));
 	seq_printf(m, "entries_sent=%d\n", atomic_read(&lb_entries_sent));
+	seq_printf(m, "ioctl: total=%d last=0x%08x pte=%d unknown=%d\n",
+		   atomic_read(&lb_ioctl_calls), READ_ONCE(lb_last_cmd),
+		   atomic_read(&lb_pte_calls), atomic_read(&lb_unknown_calls));
 	if (list_empty(&lb_apps)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {
