@@ -55,6 +55,8 @@
 #include <linux/string.h>
 #include <linux/errno.h>
 #include <linux/limits.h>
+#include <linux/jiffies.h>
+#include <linux/moduleparam.h>
 
 /* ------------------------------------------------------------------ */
 /* ABI                                                                 */
@@ -147,6 +149,7 @@ struct lb_app {
 	u32 uid;
 	int pid;
 	unsigned int nr_files;
+	unsigned long last_preread;
 };
 
 static DEFINE_MUTEX(lb_lock);
@@ -167,6 +170,7 @@ static atomic_t lb_pte_preread = ATOMIC_INIT(0);
 static atomic_t lb_pte_interrupt = ATOMIC_INIT(0);
 static atomic_t lb_preread_files = ATOMIC_INIT(0);
 static atomic_t lb_preread_bytes = ATOMIC_INIT(0);
+static atomic_t lb_preread_skipped = ATOMIC_INIT(0);
 static atomic_t lb_unknown_calls = ATOMIC_INIT(0);
 static u32 lb_last_cmd;
 
@@ -517,15 +521,32 @@ static void lb_fill_info(struct lb_app *app, struct lb_app_preread_info *info)
  * resident, we cannot tell which those were, so advise the file head instead
  * of dumping a whole 600 MB apk into the page cache.
  */
-#define LB_FADV_FILE_CAP	(32LL * 1024 * 1024)
-#define LB_FADV_CALL_CAP	(256LL * 1024 * 1024)
+/* derived from total RAM at init, overridable through module params */
+static u64 lb_file_cap = 32ULL * 1024 * 1024;
+static u64 lb_call_cap = 256ULL * 1024 * 1024;
+static unsigned int lb_file_cap_mb;
+static unsigned int lb_call_cap_mb;
+static unsigned int lb_min_interval_ms = 3000;
+
+module_param_named(file_cap_mb, lb_file_cap_mb, uint, 0644);
+module_param_named(call_cap_mb, lb_call_cap_mb, uint, 0644);
+module_param_named(min_interval_ms, lb_min_interval_ms, uint, 0644);
 
 static void lb_preread_app(struct lb_app *app)
 {
 	struct lb_file *f;
-	loff_t budget = LB_FADV_CALL_CAP;
+	loff_t budget;
 	unsigned int files = 0;
 	loff_t bytes = 0;
+
+	if (lb_min_interval_ms &&
+	    time_before(jiffies, app->last_preread +
+				msecs_to_jiffies(lb_min_interval_ms))) {
+		atomic_inc(&lb_preread_skipped);
+		return;
+	}
+	app->last_preread = jiffies;
+	budget = (loff_t)lb_call_cap;
 
 	list_for_each_entry(f, &app->files, list) {
 		struct file *fp;
@@ -539,8 +560,8 @@ static void lb_preread_app(struct lb_app *app)
 			continue;
 
 		len = (loff_t)f->nr_pages * PAGE_SIZE;
-		if (len > LB_FADV_FILE_CAP)
-			len = LB_FADV_FILE_CAP;
+		if (len > (loff_t)lb_file_cap)
+			len = (loff_t)lb_file_cap;
 		if (len > budget)
 			len = budget;
 
@@ -775,8 +796,11 @@ static int lb_collect_show(struct seq_file *m, void *v)
 	seq_printf(m, "pte: snapshot=%d preread=%d interrupt=%d\n",
 		   atomic_read(&lb_pte_snapshot), atomic_read(&lb_pte_preread),
 		   atomic_read(&lb_pte_interrupt));
-	seq_printf(m, "preread: files=%d pages=%d\n",
-		   atomic_read(&lb_preread_files), atomic_read(&lb_preread_bytes));
+	seq_printf(m, "preread: files=%d pages=%d skipped=%d\n",
+		   atomic_read(&lb_preread_files), atomic_read(&lb_preread_bytes),
+		   atomic_read(&lb_preread_skipped));
+	seq_printf(m, "caps: file=%lluMB call=%lluMB interval=%ums\n",
+		   lb_file_cap >> 20, lb_call_cap >> 20, lb_min_interval_ms);
 	if (list_empty(&lb_apps)) {
 		seq_puts(m, "file sequential collect app is empty\n");
 	} else {
@@ -857,6 +881,35 @@ static int __init lb_init(void)
 		pr_err("proc_create hot_collect failed\n");
 		remove_proc_entry("collect", lb_proc_dir);
 		goto err_dir;
+	}
+
+	{
+		unsigned long total_mb = ((unsigned long)totalram_pages << PAGE_SHIFT) >> 20;
+		unsigned int f, c;
+
+		if (!total_mb)
+			total_mb = 4096;
+		/* 1/256 of RAM per file, 1/32 per call, clamped to sane bounds */
+		f = total_mb / 256;
+		if (f < 8)
+			f = 8;
+		if (f > 64)
+			f = 64;
+		c = total_mb / 32;
+		if (c < 64)
+			c = 64;
+		if (c > 512)
+			c = 512;
+
+		if (lb_file_cap_mb)
+			f = lb_file_cap_mb;
+		if (lb_call_cap_mb)
+			c = lb_call_cap_mb;
+
+		lb_file_cap = (u64)f * 1024 * 1024;
+		lb_call_cap = (u64)c * 1024 * 1024;
+		pr_info("ram %luMB -> file cap %uMB, call cap %uMB, interval %ums\n",
+			total_mb, f, c, lb_min_interval_ms);
 	}
 
 	pr_info("registered /dev/%s minor %d, /proc/iorap_node, version 3.0.0\n",
