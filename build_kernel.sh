@@ -134,6 +134,21 @@ KSU_PO
         grep -q 'linux/sched/task.h' "$AL" || \
             sed -i '/#include <linux\/kref.h>/a #include <linux/sched/task.h>' "$AL"
     fi
+    # 4.19: current->seccomp has no filter_count (added 5.9).
+    AP=KernelSU/kernel/policy/app_profile.c
+    if [ -f "$AP" ]; then
+        sed -i 's@^\( *\)atomic_set(&current->seccomp.filter_count, 0);@\1#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)\n\1atomic_set(\&current->seccomp.filter_count, 0);\n\1#endif@' "$AP"
+    fi
+    # 4.19: task_work_add() takes bool, not TWA_*.
+    for f in KernelSU/kernel/supercall/supercall.c KernelSU/kernel/policy/allowlist.c; do
+        [ -f "$f" ] && sed -i 's/TWA_RESUME/true/g' "$f"
+    done
+    # 4.19: path_mount() arrived in 5.12 and do_mount() takes a __user path;
+    # skip the mount-propagation change in global mount-ns mode.
+    SMN=KernelSU/kernel/infra/su_mount_ns.c
+    if [ -f "$SMN" ]; then
+        sed -i 's#int pm_ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);#int pm_ret = 0; /* 4.19: no path_mount() */#' "$SMN"
+    fi
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
