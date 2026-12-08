@@ -66,6 +66,7 @@
 #include <linux/limits.h>
 #include <linux/jiffies.h>
 #include <linux/radix-tree.h>
+#include <linux/bitmap.h>
 #include <linux/moduleparam.h>
 
 /* ------------------------------------------------------------------ */
@@ -148,6 +149,7 @@ struct lb_file {
 	loff_t nr_pages;
 	unsigned int bitmap_longs;
 	unsigned long *bitmap;	/* nr_pages bits, NULL = never snapshotted */
+	bool seen;
 	char path[LB_PATH_MAX];
 };
 
@@ -184,6 +186,7 @@ static atomic_t lb_preread_bytes = ATOMIC_INIT(0);
 static atomic_t lb_preread_skipped = ATOMIC_INIT(0);
 static atomic_long_t lb_bitmap_bytes = ATOMIC_INIT(0);
 static atomic_t lb_snapshot_calls = ATOMIC_INIT(0);
+static atomic_t lb_snapshot_pages = ATOMIC_INIT(0);
 
 struct lb_preread_acc {
 	unsigned int files;
@@ -368,6 +371,23 @@ static int lb_add_file(struct lb_app *app, const char *path)
 	if (pages <= 0)
 		return 0;
 
+	/* keep the entry (and its bitmap) when the file is unchanged, so the
+	 * pages recorded on the previous launch survive until the next
+	 * snapshot replaces them.
+	 */
+	list_for_each_entry(e, &app->files, list) {
+		if (strcmp(e->path, path))
+			continue;
+		e->seen = true;
+		if (e->nr_pages != pages || e->ino != st.ino) {
+			lb_bitmap_free(e);
+			e->mtime = st.mtime;
+			e->ino = st.ino;
+			e->nr_pages = pages;
+		}
+		return 0;
+	}
+
 	e = kzalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
@@ -375,6 +395,7 @@ static int lb_add_file(struct lb_app *app, const char *path)
 	e->mtime = st.mtime;
 	e->ino = st.ino;
 	e->nr_pages = pages;
+	e->seen = true;
 	strscpy(e->path, path, LB_PATH_MAX);
 
 	list_add_tail(&e->list, &app->files);
@@ -443,7 +464,6 @@ static struct lb_app *lb_app_get_or_add(const char *pkg, u32 uid, int pid)
 	if (a) {
 		a->uid = uid;
 		a->pid = pid;
-		lb_app_free_files(a);
 		return a;
 	}
 
@@ -472,9 +492,13 @@ static void lb_scan_package(struct lb_app *app)
 	struct lb_dir_ctx dc;
 	int i;
 
+	struct lb_file *f, *tmp;
+
 	if (!app)
 		return;
-	lb_app_free_files(app);
+
+	list_for_each_entry(f, &app->files, list)
+		f->seen = false;
 
 	for (i = 0; i < (int)ARRAY_SIZE(roots); i++) {
 		dc.actor = lb_actor_hash;
@@ -483,6 +507,16 @@ static void lb_scan_package(struct lb_app *app)
 		lb_list_dir(&dc);
 		if (app->nr_files)
 			break;
+	}
+
+	/* drop entries whose file disappeared, keeping the rest's bitmaps */
+	list_for_each_entry_safe(f, tmp, &app->files, list) {
+		if (f->seen)
+			continue;
+		lb_bitmap_free(f);
+		list_del(&f->list);
+		kfree(f);
+		app->nr_files--;
 	}
 }
 
@@ -605,17 +639,23 @@ static void lb_snapshot_app(struct lb_app *app)
 {
 	struct lb_file *f;
 	unsigned int files = 0, bitmaps = 0;
+	unsigned long pages = 0;
 
 	list_for_each_entry(f, &app->files, list) {
 		files++;
 		lb_snapshot_file(f);
-		if (f->bitmap)
+		if (f->bitmap) {
 			bitmaps++;
+			pages += bitmap_weight(f->bitmap,
+					       (unsigned int)f->nr_pages);
+		}
 	}
 
 	atomic_inc(&lb_snapshot_calls);
-	pr_info("snapshot: pkg=%s files=%u bitmaps=%u mem=%ldKB\n",
-		app->pkg, files, bitmaps, atomic_long_read(&lb_bitmap_bytes) >> 10);
+	atomic_add((int)pages, &lb_snapshot_pages);
+	pr_info("snapshot: pkg=%s files=%u bitmaps=%u pages=%lu mem=%ldKB\n",
+		app->pkg, files, bitmaps, pages,
+		atomic_long_read(&lb_bitmap_bytes) >> 10);
 }
 
 /*
@@ -954,8 +994,9 @@ static int lb_collect_show(struct seq_file *m, void *v)
 	seq_printf(m, "preread: files=%d pages=%d skipped=%d\n",
 		   atomic_read(&lb_preread_files), atomic_read(&lb_preread_bytes),
 		   atomic_read(&lb_preread_skipped));
-	seq_printf(m, "snapshot: calls=%d bitmap_mem=%ldKB cap=%luKB\n",
+	seq_printf(m, "snapshot: calls=%d pages=%d bitmap_mem=%ldKB cap=%luKB\n",
 		   atomic_read(&lb_snapshot_calls),
+		   atomic_read(&lb_snapshot_pages),
 		   atomic_long_read(&lb_bitmap_bytes) >> 10, lb_bitmap_cap >> 10);
 	seq_printf(m, "caps: interval=%ums\n", lb_min_interval_ms);
 	if (list_empty(&lb_apps)) {
