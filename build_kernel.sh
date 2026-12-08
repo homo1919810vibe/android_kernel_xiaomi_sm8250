@@ -78,6 +78,10 @@ if [ "$ENABLE_KSU" -eq 1 ]; then
     rm -rf KernelSU
     echo "[*] Cloning SukiSU-Nova..."
     git clone --depth=1 https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+    # 4.19 predates MODULE_IMPORT_NS(); drop those lines or the module
+    # build fails with "type specifier missing".
+    grep -rl "MODULE_IMPORT_NS" KernelSU/kernel 2>/dev/null | \
+        xargs -r sed -i '/^MODULE_IMPORT_NS(/d'
     echo "[*] Wiring into drivers/ ..."
     rm -f drivers/kernelsu
     ln -sf ../KernelSU/kernel drivers/kernelsu
