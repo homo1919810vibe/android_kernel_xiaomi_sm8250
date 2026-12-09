@@ -108,6 +108,40 @@ if [ "$ENABLE_KSU" -eq 1 ]; then
 fi
 
 # ==========================================
+# NoMount Setup
+# ==========================================
+echo "==========================================="
+echo " [*] Initializing NoMount Setup"
+echo "==========================================="
+rm -rf NoMount
+if git clone --depth=1 https://github.com/maxsteeel/nomount NoMount; then
+    if [ -d NoMount/kernel/src ]; then
+        rm -f fs/nomount
+        ln -sfn ../NoMount/kernel/src fs/nomount
+        grep -q "nomount" fs/Makefile || \
+            printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+        if ! grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig; then
+            # insert before the final endmenu of the filesystem menu
+            python3 - <<'NMK'
+import io
+p = 'fs/Kconfig'
+s = open(p, encoding='utf-8').read()
+i = s.rfind('endmenu')
+if i < 0:
+    raise SystemExit('no endmenu in fs/Kconfig')
+s = s[:i] + 'source "fs/nomount/Kconfig"\n\n' + s[i:]
+open(p, 'w', encoding='utf-8').write(s)
+NMK
+        fi
+        echo "[+] NoMount wired into fs/"
+    else
+        echo "[!] NoMount/kernel/src missing, skipping"
+    fi
+else
+    echo "[!] NoMount clone failed, skipping"
+fi
+
+# ==========================================
 # Baseband-guard Setup
 # ==========================================
 echo "==========================================="
@@ -248,6 +282,12 @@ build_target() {
             -e KSU_SUSFS \
             -e KSU_MANUAL_HOOK \
             -d KSU_TRACEPOINT_HOOK
+    fi
+
+    # 2b. NoMount
+    if [ -d fs/nomount ]; then
+        echo "[*] Injecting NoMount configuration..."
+        scripts/config --file "${OUT_DIR}/.config" -e NOMOUNT
     fi
 
     # 3. MIUI configurations
