@@ -201,7 +201,8 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+	if (susfs_is_current_proc_umounted_app() &&
+	    f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
 		if (!path_err) {
 			buf.sb = path.dentry->d_inode->i_sb;
@@ -336,7 +337,8 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
 		return -EBADF;
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+	if (susfs_is_current_proc_umounted_app() &&
+	    f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
 		if (!path_err) {
 			buf.sb = path.dentry->d_inode->i_sb;
@@ -460,7 +462,8 @@ int ksys_getdents64(unsigned int fd, struct linux_dirent64 __user *dirent,
 		return -EBADF;
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+	if (susfs_is_current_proc_umounted_app() &&
+	    f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
 		if (!path_err) {
 			buf.sb = path.dentry->d_inode->i_sb;
@@ -584,7 +587,8 @@ COMPAT_SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
 		return -EBADF;
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+	if (susfs_is_current_proc_umounted_app() &&
+	    f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
 		if (!path_err) {
 			buf.sb = path.dentry->d_inode->i_sb;
@@ -712,7 +716,8 @@ COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,
 
 
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-	if (f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+	if (susfs_is_current_proc_umounted_app() &&
+	    f.file->f_inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		path_err = susfs_get_data_path(&path);
 		if (!path_err) {
 			buf.sb = path.dentry->d_inode->i_sb;
